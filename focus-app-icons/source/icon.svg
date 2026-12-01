@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs><linearGradient id="rim" x1="0.2" y1="0" x2="0.8" y2="1"><stop stop-color="#ff8a4d"/><stop offset="1" stop-color="#ea3b58"/></linearGradient><linearGradient id="face" x1="0.2" y1="0" x2="0.8" y2="1"><stop stop-color="#fff8dc"/><stop offset="1" stop-color="#ffe2a6"/></linearGradient><linearGradient id="wall" x1="0.2" y1="0" x2="0.8" y2="1"><stop stop-color="#35b2ec"/><stop offset="1" stop-color="#0f6cc0"/></linearGradient><linearGradient id="in" x1="0.2" y1="0" x2="0.8" y2="1"><stop stop-color="#b4f1fb"/><stop offset="1" stop-color="#46bff0"/></linearGradient><linearGradient id="gold" x1="0.2" y1="0" x2="0.8" y2="1"><stop stop-color="#ffdc55"/><stop offset="1" stop-color="#f59a12"/></linearGradient><linearGradient id="base" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#8a6bff"/><stop offset="1" stop-color="#5a37d6"/></linearGradient></defs>
+<circle cx="128" cy="26" r="17" fill="url(#base)"/>
+<circle cx="123" cy="21" r="5.500" fill="#cfc2ff"/>
+<path d="M20 216V136A108 108 0 0 1 236 136V216Z" fill="url(#wall)"/>
+<path d="M33 216V136A95 95 0 0 1 223 136V216Z" fill="url(#in)"/>
+<path d="M88 192L80 208M168 192L176 208" stroke="#c12a4c" stroke-width="22" stroke-linecap="round"/>
+<path d="M128 84V66" stroke="#c12a4c" stroke-width="14" stroke-linecap="round"/>
+<g transform="translate(84 83) rotate(-36)"><path d="M-27 8A27 27 0 0 1 27 8Z" fill="url(#gold)"/><circle cy="-21" r="6" fill="#f29a14"/><path d="M-17 0A19 19 0 0 1 -4 -12" fill="none" stroke="#fff0a0" stroke-width="6" stroke-linecap="round"/></g><g transform="translate(172 83) rotate(36)"><path d="M-27 8A27 27 0 0 1 27 8Z" fill="url(#gold)"/><circle cy="-21" r="6" fill="#f29a14"/><path d="M-17 0A19 19 0 0 1 -4 -12" fill="none" stroke="#fff0a0" stroke-width="6" stroke-linecap="round"/></g>
+<circle cx="128" cy="143" r="70" fill="url(#rim)"/>
+<circle cx="128" cy="143" r="53" fill="#c93550"/>
+<circle cx="128" cy="145" r="51" fill="url(#face)"/>
+<path d="M128 115V147L150 160" fill="none" stroke="#3b2a7a" stroke-width="21" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M47 150A80 80 0 0 1 55 106" fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round"/>
+<path d="M47 172V186" stroke="#fff" stroke-width="14" stroke-linecap="round"/>
+<path d="M207 150V190" stroke="#e3fbff" stroke-width="8" stroke-linecap="round"/>
+<rect x="10.667" y="202.667" width="234.667" height="42.667" rx="14" fill="url(#base)"/>
+<rect x="22" y="208" width="212" height="9" rx="4.500" fill="#b9a6ff"/>
+</svg>
