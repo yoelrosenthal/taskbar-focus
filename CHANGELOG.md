@@ -10,6 +10,16 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.4.2] - 2026-12-01
+
+### Changed
+
+- Replace the app icon with an alarm clock under a glass dome
+- docs: tighten agent instructions after review
+- docs: commit agent instructions
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.4.1...v0.4.2
+
 ## [0.4.1] - 2026-08-20
 
 ### Changed
