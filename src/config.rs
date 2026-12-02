@@ -440,7 +440,8 @@ impl Config {
             }
             Err(e) => {
                 eprintln!(
-                    "taskbar-focus: {} is invalid ({e}); using defaults",
+                    "{}: {} is invalid ({e}); using defaults",
+                    crate::APP_NAME,
                     path.display()
                 );
                 let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
@@ -461,7 +462,7 @@ impl Config {
         let body = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let text = format!(
-            "# taskbar-focus configuration.\n\
+            "# Taskbar Focus configuration.\n\
              # Edit freely - unknown or missing keys fall back to defaults.\n\
              # Durations are in minutes and may be fractional.\n\n{body}"
         );

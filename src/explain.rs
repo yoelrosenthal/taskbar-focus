@@ -13,8 +13,9 @@ pub fn report() -> String {
     let mut s = String::new();
     let v = env!("CARGO_PKG_VERSION");
     s.push_str(&format!(
-        "taskbar-focus {v} - what this program does to your system\n\
-         =========================================================\n\n"
+        "{} {v} - what this program does to your system\n\
+         =========================================================\n\n",
+        crate::APP_NAME
     ));
 
     s.push_str(

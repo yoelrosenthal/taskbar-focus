@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="focus-app-icons/icon-256.png" width="120" alt="Taskbar-Focus app icon">
+<img src="focus-app-icons/icon-256.png" width="120" alt="Taskbar Focus app icon">
 
-# Taskbar-Focus
+# Taskbar Focus
 
 [![Crates.io](https://img.shields.io/crates/v/taskbar-focus?logo=rust&label=crates.io)](https://crates.io/crates/taskbar-focus)
 [![CI](https://github.com/yoelrosenthal/taskbar-focus/actions/workflows/ci.yml/badge.svg)](https://github.com/yoelrosenthal/taskbar-focus/actions/workflows/ci.yml)
@@ -13,7 +13,7 @@
 
 **A lightweight focus timer for Windows with automatic Do Not Disturb.**
 
-Taskbar-Focus keeps the current session visible, silences notifications while
+Taskbar Focus keeps the current session visible, silences notifications while
 you focus, and restores them when it is time for a break.
 
 Windows 10 or 11 · 64-bit · No administrator access required
@@ -48,7 +48,7 @@ and run it.
 
 ## Quick start
 
-1. Open Taskbar-Focus. It runs in the Windows notification area beside the
+1. Open Taskbar Focus. It runs in the Windows notification area beside the
    clock, and shows a compact countdown on the desktop.
 2. Left-click the progress-ring icon (or the countdown) to start a focus
    session.
@@ -56,14 +56,14 @@ and run it.
    settings, and other actions.
 
 Windows 11 may place new notification-area icons behind the **^** arrow. Open
-the overflow area and drag the Taskbar-Focus icons onto the taskbar if you want
+the overflow area and drag the Taskbar Focus icons onto the taskbar if you want
 them to remain visible.
 
 ## Tray status
 
 The notification-area icons show the current state without opening a window.
 
-![Windows notification area with the Taskbar-Focus progress ring and muted-notifications icon](docs/images/tray-icons.png)
+![Windows notification area with the Taskbar Focus progress ring and muted-notifications icon](docs/images/tray-icons.png)
 
 - The **progress ring** is red during focus, green during a break, grey while
   idle, and faded while paused.
@@ -79,10 +79,10 @@ A compact countdown is shown by default. Move it, resize it, and park it over
 the taskbar or anywhere else on the desktop. Clicking it starts, pauses, or
 resumes the timer.
 
-![Taskbar-Focus timer window showing a focus countdown](docs/images/timer-window.png)
+![Taskbar Focus timer window showing a focus countdown](docs/images/timer-window.png)
 
 Turn it off in **Settings → Timer window**, or choose **Hide timer window** from
-the tray menu. Taskbar-Focus remembers its size and position. Use **Reset window
+the tray menu. Taskbar Focus remembers its size and position. Use **Reset window
 size** to return to the default layout.
 
 ## Settings
@@ -100,7 +100,7 @@ from the top of the window, or open a page:
 | Timer window | Compact countdown visibility and always-on-top |
 | Hotkeys | Global shortcuts |
 
-![Taskbar-Focus Settings window on the Timer page](docs/images/settings-window.png)
+![Taskbar Focus Settings window on the Timer page](docs/images/settings-window.png)
 
 Changes apply when you select **Save**. **Save as new preset** keeps the current
 timer lengths as a separate preset. **Restore defaults** loads the built-in
@@ -141,14 +141,14 @@ master mute and a switch per event.
 
 ## Do Not Disturb
 
-When focus begins, Taskbar-Focus enables the same **Do not disturb** mode used
+When focus begins, Taskbar Focus enables the same **Do not disturb** mode used
 by Windows. When a break begins, it restores notifications. You can keep muting
 through short breaks and only unmute on a long break. Windows priority apps and
 contacts continue to follow your existing priority settings.
 
 ## Presets
 
-Taskbar-Focus includes three presets:
+Taskbar Focus includes three presets:
 
 | Preset | Focus | Short break | Long break |
 | --- | ---: | ---: | ---: |
@@ -189,7 +189,7 @@ Run `taskbar-focus --help` for the complete command list.
 
 ## Privacy and local data
 
-Taskbar-Focus does not require an account, collect telemetry, or make network
+Taskbar Focus does not require an account, collect telemetry, or make network
 connections. It never requires administrator rights.
 
 Local files are stored in `%APPDATA%\taskbar-focus`:

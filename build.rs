@@ -17,9 +17,9 @@ fn main() {
     {
         let version = env!("CARGO_PKG_VERSION");
         let mut res = winresource::WindowsResource::new();
-        res.set("ProductName", "taskbar-focus")
+        res.set("ProductName", "Taskbar Focus")
             .set("FileDescription", "Taskbar Focus")
-            .set("CompanyName", "taskbar-focus contributors (open source)")
+            .set("CompanyName", "Taskbar Focus contributors (open source)")
             .set(
                 "LegalCopyright",
                 "MIT licensed. Copyright (c) 2026 contributors",

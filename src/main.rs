@@ -20,6 +20,11 @@
 
 #![windows_subsystem = "windows"]
 
+/// The name shown to people wherever the app names itself: tooltips,
+/// notifications, window titles and messages. The executable, the command
+/// line and the settings folder keep the `taskbar-focus` spelling.
+pub const APP_NAME: &str = "Taskbar Focus";
+
 mod audit;
 mod cli;
 mod clock;
@@ -43,7 +48,7 @@ fn main() {
     let command = match cli::parse(&args) {
         Ok(c) => c,
         Err(e) => {
-            report(&format!("taskbar-focus: {}\n\n{}", e.0, cli::HELP));
+            report(&format!("{APP_NAME}: {}\n\n{}", e.0, cli::HELP));
             std::process::exit(2);
         }
     };
@@ -54,7 +59,7 @@ fn main() {
             return;
         }
         Command::Version => {
-            report(&format!("taskbar-focus {}", env!("CARGO_PKG_VERSION")));
+            report(&format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
             return;
         }
 
@@ -68,6 +73,9 @@ fn main() {
     let (already_running, _mutex) = acquire_single_instance();
     if already_running {
         forward_to_running_instance(&command);
+        return;
+    }
+    if command == Command::Quit {
         return;
     }
 
@@ -88,7 +96,7 @@ fn main() {
         ));
     }
     if let Err(e) = ui::app::run(config, timer, command, first_run) {
-        report(&format!("taskbar-focus failed to start: {e}"));
+        report(&format!("{APP_NAME} failed to start: {e}"));
         std::process::exit(1);
     }
 }
@@ -118,7 +126,9 @@ fn forward_to_running_instance(command: &Command) {
     let class = ui::wide(ui::app::CLASS_MAIN);
     let hwnd = unsafe { FindWindowW(class.as_pcwstr(), PCWSTR::null()) };
     let Ok(hwnd) = hwnd else {
-        report("taskbar-focus is already running, but its window could not be found.");
+        report(&format!(
+            "{APP_NAME} is already running, but its window could not be found."
+        ));
         return;
     };
     if hwnd.is_invalid() {
@@ -155,7 +165,7 @@ fn report(text: &str) {
         return;
     }
     let body = ui::wide(text);
-    let title = ui::wide("taskbar-focus");
+    let title = ui::wide(APP_NAME);
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
             Some(HWND::default()),

@@ -193,7 +193,7 @@ jobs:
         run: |
           gh release create $env:TAG `
             dist/taskbar-focus.exe dist/SHA256SUMS.txt dist/taskbar-focus.json `
-            --title "taskbar-focus $env:TAG" `
+            --title "Taskbar Focus $env:TAG" `
             --notes-file dist/NOTES.md
 
       # Last, because it is the only irreversible step: a crates.io version can
