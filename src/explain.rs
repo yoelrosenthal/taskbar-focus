@@ -119,9 +119,9 @@ pub fn report() -> String {
             "  With this disabled the program makes none of the registry writes\n  \
              below and controls no services for Do Not Disturb, except once at\n  \
              startup to undo the changes of an earlier run that ended without\n  \
-             restoring them. The only Do Not Disturb state it reads is the\n  \
-             read-only query described under MUTED INDICATOR, which only happens\n  \
-             if you switched an indicator on.\n\n",
+             restoring them. Apart from that, the only Do Not Disturb state it\n  \
+             reads is the read-only query described under MUTED INDICATOR, which\n  \
+             only happens if you switched an indicator on.\n\n",
         );
     } else {
         s.push_str(
