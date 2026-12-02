@@ -10,6 +10,19 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.4.3] - 2026-12-02
+
+### Fixed
+
+- name the app Taskbar Focus and keep notifications on screen
+
+### Changed
+
+- Delay muting only after a notification the shell accepted
+- Use the documented setting for notification time, and finish the rename
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.4.2...v0.4.3
+
 ## [0.4.2] - 2026-12-01
 
 ### Changed
