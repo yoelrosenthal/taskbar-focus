@@ -71,9 +71,11 @@ impl Tray {
     /// The notification carries the application icon. Without `NIIF_USER`
     /// Windows shows whatever the tray icon is at that moment, which is the
     /// progress ring, often half drawn or faded.
-    pub fn notify(&self, title: &str, body: &str) {
+    ///
+    /// Returns whether the shell accepted it.
+    pub fn notify(&self, title: &str, body: &str) -> bool {
         if !self.added {
-            return;
+            return false;
         }
         let mut data = self.base();
         data.uFlags = NIF_INFO;
@@ -81,9 +83,7 @@ impl Tray {
         data.hBalloonIcon = crate::ui::app::shared_icon();
         fill(&mut data.szInfoTitle, title);
         fill(&mut data.szInfo, body);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
 
     /// Called after Explorer restarts, which silently drops every tray icon.

@@ -398,15 +398,13 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Notify { title, body } => {
-                    self.tray.notify(&title, &body);
-                    notification_sent = true;
+                    notification_sent |= self.tray.notify(&title, &body);
                 }
                 UiEvent::Sound(_) => sound::play(),
                 UiEvent::Alert { title, body, event } => visual_alerts.push((title, body, event)),
                 UiEvent::Refresh => {}
                 UiEvent::Warn(message) => {
-                    self.tray.notify(crate::APP_NAME, &message);
-                    notification_sent = true;
+                    notification_sent |= self.tray.notify(crate::APP_NAME, &message);
                 }
             }
         }
