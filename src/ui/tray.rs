@@ -51,18 +51,25 @@ impl Tray {
     }
 
     /// Add or update the icon and tooltip.
+    ///
+    /// The icon is first added as the application icon and only then given
+    /// `icon`. Windows takes the small icon in the header of this app's
+    /// notifications from the icon it was first added with, and keeps it.
     pub fn set(&mut self, icon: HICON, tooltip: &str) {
         let mut data = self.base();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        data.hIcon = icon;
         fill(&mut data.szTip, tooltip);
-        let msg = if self.added { NIM_MODIFY } else { NIM_ADD };
-        let ok = unsafe { Shell_NotifyIconW(msg, &data) }.as_bool();
-        if ok {
-            self.added = true;
-        } else if self.added {
-            self.added = false;
+        if !self.added {
+            data.hIcon = crate::ui::app::shared_icon();
+            self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+            if self.added {
+                data.hIcon = icon;
+                let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+            }
+            return;
         }
+        data.hIcon = icon;
+        self.added = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
     }
 
     /// Show a notification. `NIIF_NOSOUND` because we play our own cue, and

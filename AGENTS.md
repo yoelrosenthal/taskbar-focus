@@ -30,6 +30,7 @@ Write **few** tests. Only for logic that would genuinely hurt if it broke:
 - the timer state machine
 - the registry blob rewriting in `os::dnd::profile`
 - clock/sleep reconciliation
+- the PC lock engine
 
 Do not write tests for string formatting, buffer helpers, enum mappings,
 argument parsing or other low-risk code. Prefer running the real application and

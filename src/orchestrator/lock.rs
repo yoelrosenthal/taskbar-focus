@@ -1,0 +1,315 @@
+//! PC locks: the engine's effects, turned into actions on the timer, Do
+//! Not Disturb and the PC.
+
+use super::{Orchestrator, UiEvent};
+use crate::config::Config;
+use crate::lock::settings::Day;
+use crate::lock::store::Loaded;
+use crate::lock::{Card, Effect, Engine, LockState, Saved, Session, Status};
+use crate::os::localtime::{format_when, Local};
+use crate::os::lock::moment;
+use crate::timer::Cmd;
+
+/// How often a running locked period is saved, in ms.
+const CHECKPOINT_EVERY: i64 = 30_000;
+/// How long to wait after a failed save, in ms.
+const SAVE_RETRY: i64 = 5_000;
+
+/// The lock engine, with what it needs from Windows.
+pub struct LockControl {
+    engine: Engine,
+    session: Session,
+    saved_at: i64,
+    /// When saving last failed, until it works again.
+    save_failed: Option<i64>,
+    /// The saved file could not be read, so it must not be replaced.
+    read_only: bool,
+    /// Windows reports locks to the window.
+    registered: bool,
+    /// Things to report once the window is up.
+    waiting: Vec<UiEvent>,
+}
+
+impl LockControl {
+    /// Session notifications must already be registered.
+    ///
+    /// Settings that could not be read keep the schedule last accepted.
+    pub fn new(config: &mut Config, config_lost: bool) -> Self {
+        let loaded = crate::lock::store::load();
+        let read_only = matches!(loaded, Loaded::Inaccessible);
+        let mut waiting = Vec::new();
+        let saved = match loaded {
+            Loaded::Ready(saved) => saved,
+            Loaded::Damaged => {
+                waiting.push(notice(
+                    "PC lock",
+                    "The saved lock state could not be read and was set aside. No lock is pending.",
+                ));
+                Saved::default()
+            }
+            Loaded::Inaccessible => {
+                waiting.push(notice(
+                    "PC lock",
+                    "The saved lock state is in use by another program. Restart the app to use it.",
+                ));
+                Saved::default()
+            }
+        };
+        if config_lost {
+            config.lock = saved.accepted().clone();
+            config.lock.clamp();
+            waiting.push(notice(
+                "Settings could not be read",
+                "Other settings are back to their defaults. The PC lock schedule was kept.",
+            ));
+        }
+        let now = moment();
+        let (engine, effects) = Engine::start(saved, &config.lock, now, &Local);
+        for effect in effects {
+            if let Effect::Log(line) = effect {
+                crate::audit::log(&line);
+            }
+        }
+        LockControl {
+            engine,
+            session: crate::os::lock::query(),
+            saved_at: now.tick,
+            save_failed: None,
+            read_only,
+            registered: true,
+            waiting,
+        }
+    }
+
+    pub fn dnd_suppressed(&self) -> bool {
+        self.engine.saved().dnd_suppressed
+    }
+
+    pub fn set_dnd_suppressed(&mut self, on: bool) {
+        self.engine.set_dnd_suppressed(on);
+    }
+
+    /// Save changed state, and a running period regularly.
+    fn save(&mut self, out: &mut Vec<UiEvent>) {
+        let tick = moment().tick;
+        let checkpoint = self.engine.in_period() && tick - self.saved_at >= CHECKPOINT_EVERY;
+        let too_soon = self.save_failed.is_some_and(|t| tick - t < SAVE_RETRY);
+        if self.read_only || too_soon || (!self.engine.take_dirty() && !checkpoint) {
+            return;
+        }
+        self.saved_at = tick;
+        let result = crate::lock::store::save(self.engine.saved());
+        if result.is_err() {
+            self.engine.save_again();
+        }
+        let reported = self.save_failed.is_some();
+        self.save_failed = result.is_err().then_some(tick);
+        match result {
+            Err(e) if !reported => {
+                crate::audit::log(&format!("lock: lock.toml could not be saved: {e}"));
+                out.push(notice(
+                    "Lock state not saved",
+                    &format!("A PC lock may be forgotten if the app restarts. {e}"),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn notice(title: &str, body: &str) -> UiEvent {
+    UiEvent::Notice {
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
+impl Orchestrator {
+    /// Advance the lock engine. State is saved before a lock is requested.
+    pub(super) fn lock_tick(&mut self) -> Vec<UiEvent> {
+        let mut out = std::mem::take(&mut self.lock.waiting);
+        let effects = self
+            .lock
+            .engine
+            .advance(moment(), self.lock.session, &Local);
+        let mut lock_due = false;
+        for effect in effects {
+            match effect {
+                Effect::Lock => lock_due = true,
+                Effect::AlreadyLocked => {
+                    crate::audit::log("lock: due while the PC was already locked");
+                    out.extend(self.quiet_for_lock());
+                }
+                Effect::Log(line) => crate::audit::log(&line),
+            }
+        }
+        self.lock.save(&mut out);
+        if lock_due {
+            out.push(UiEvent::LockDue);
+        }
+        out
+    }
+
+    /// Lock the PC now, unless it has been locked meanwhile.
+    pub fn perform_lock(&mut self) -> Vec<UiEvent> {
+        let mut out = self.quiet_for_lock();
+        self.lock.save(&mut out);
+        if self.lock.session.lock != LockState::Locked {
+            if let Err(e) = crate::os::lock::lock() {
+                crate::audit::log(&format!("lock: LockWorkStation failed: {e}"));
+            }
+        }
+        out
+    }
+
+    /// Pause focus and release Do Not Disturb until focus is resumed by hand.
+    fn quiet_for_lock(&mut self) -> Vec<UiEvent> {
+        if self.timer.state().phase().is_some() {
+            self.lock.set_dnd_suppressed(true);
+        }
+        let mut out = self.apply(Cmd::Pause);
+        out.push(UiEvent::CloseAlert);
+        self.dnd_engage_after = None;
+        self.request_dnd_release();
+        out
+    }
+
+    /// Windows reported a lock, an unlock or a connection change.
+    pub fn note_session(&mut self, event: u32, session_id: u32) -> Vec<UiEvent> {
+        crate::os::lock::note_change(&mut self.lock.session, event, session_id);
+        self.lock_tick()
+    }
+
+    /// Whether Windows agreed to report locks. Until it does, the lock state is
+    /// unknown.
+    pub fn set_lock_reports(&mut self, on: bool) {
+        if on && !self.lock.registered {
+            self.refresh_session();
+        }
+        self.lock.registered = on;
+        if !on {
+            self.lock.session.lock = LockState::Unknown;
+        }
+    }
+
+    pub fn has_lock_reports(&self) -> bool {
+        self.lock.registered
+    }
+
+    /// Ask Windows again after a wake or reconnection, whose notifications may be
+    /// missing or still queued.
+    pub fn refresh_session(&mut self) {
+        let seen = crate::os::lock::query();
+        if seen.lock != LockState::Unknown {
+            self.lock.session = seen;
+        }
+    }
+
+    /// Returns true when a change does not apply to the coming lock.
+    pub(super) fn apply_lock_settings(&mut self) -> bool {
+        self.lock
+            .engine
+            .apply_settings(&self.config.lock, moment(), &Local)
+    }
+
+    /// Postpone the coming lock, or only the one the user was shown.
+    pub fn postpone_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
+        if !self.lock.engine.postpone(day, moment(), &Local) {
+            return vec![notice("Lock not postponed", &self.why_not_adjustable())];
+        }
+        crate::audit::log("lock: postponed");
+        self.after_lock_change()
+    }
+
+    pub fn skip_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
+        if !self.lock.engine.skip(day, moment(), &Local) {
+            return vec![notice("Lock not skipped", &self.why_not_adjustable())];
+        }
+        crate::audit::log("lock: skipped");
+        self.after_lock_change()
+    }
+
+    pub fn skip_late_lock(&mut self) -> Vec<UiEvent> {
+        if !self.lock.engine.skip_late() {
+            return vec![notice(
+                "Lock not skipped",
+                "The lock can no longer be skipped.",
+            )];
+        }
+        crate::audit::log("lock: skipped on the late-return warning");
+        self.after_lock_change()
+    }
+
+    pub fn end_locked_period(&mut self) -> Vec<UiEvent> {
+        if !self.lock.engine.end_period() {
+            return vec![notice(
+                "Locked period not ended",
+                "It has already ended, or a strict lock is in force.",
+            )];
+        }
+        crate::audit::log("lock: locked period ended by hand");
+        self.after_lock_change()
+    }
+
+    /// Save the lock state before the app closes.
+    pub fn save_lock(&mut self) {
+        let mut unseen = Vec::new();
+        self.lock.save(&mut unseen);
+    }
+
+    fn after_lock_change(&mut self) -> Vec<UiEvent> {
+        let mut out = vec![UiEvent::Refresh];
+        self.lock.save(&mut out);
+        out
+    }
+
+    fn why_not_adjustable(&self) -> String {
+        let now = moment();
+        match self.lock_status() {
+            Status::Open { left: 0, .. } => "No postponements are left for this lock.".into(),
+            Status::CutoffPassed { lock } => format!(
+                "The cutoff has passed. The PC locks at {}.",
+                format_when(lock, now.wall)
+            ),
+            Status::LockedUntil { end, .. } => format!(
+                "The PC is in its locked period until {}.",
+                format_when(end, now.wall)
+            ),
+            Status::Late { .. } => "The lock time has passed.".into(),
+            _ => "No lock is due today.".into(),
+        }
+    }
+
+    /// False when the locked period may not be ended.
+    pub fn hold_lock_countdown(&mut self) -> bool {
+        self.lock.engine.hold(moment())
+    }
+
+    pub fn release_lock_countdown(&mut self) {
+        self.lock.engine.release(moment());
+    }
+
+    pub fn lock_card(&mut self) -> Option<Card> {
+        let session = self.lock.session;
+        self.lock.engine.card(moment(), session, &Local)
+    }
+
+    pub fn dismiss_lock_card(&mut self, card: &Card) {
+        self.lock.engine.dismiss(card);
+    }
+
+    pub fn lock_status(&self) -> Status {
+        self.lock.engine.status(moment(), &Local)
+    }
+
+    /// Why the app may not be closed right now, if it may not.
+    pub fn exit_refusal(&self) -> Option<UiEvent> {
+        if !self.lock.engine.exit_refused(moment(), &Local) {
+            return None;
+        }
+        Some(notice(
+            "Exit is not available",
+            "A strict lock is in force. Exit returns when its locked period ends.",
+        ))
+    }
+}

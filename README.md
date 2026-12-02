@@ -92,13 +92,27 @@ from the top of the window, or open a page:
 
 | Page | What it covers |
 | --- | --- |
+| General | Starting with Windows |
 | Timer | Preset lengths for focus, short break, and long break |
 | Sequence | Automatic cycles, strict focus, sleep, and restart |
 | Notifications | Tray toasts, a centre overlay, and a screen flash |
 | Do Not Disturb | Muting during focus, and optionally through short breaks |
 | Sounds | Mute, plus which events play the Windows Asterisk cue |
 | Timer window | Compact countdown visibility and always-on-top |
-| Hotkeys | Global shortcuts |
+| Hotkeys | Global shortcuts, and the keyboard shortcuts below |
+| PC lock | Locking the PC at a set time |
+
+Keyboard shortcuts also work inside the app. By default:
+
+- In the tray menu, press the letter shown on the right of a line. In the
+  **Preset** menu, 1 to 9 choose a preset.
+- In the timer window, Space starts, pauses and resumes.
+- In Settings, Ctrl+K searches, Ctrl+S saves, Esc closes without saving, and
+  Ctrl+Tab and Ctrl+Shift+Tab change page.
+
+Each one can be changed on the **Hotkeys** page. Clear a key to remove that
+shortcut, or switch off **Use keyboard shortcuts** to remove them all. In the
+timer window, Shift+F10 always opens the menu.
 
 ![Taskbar Focus Settings window on the Timer page](docs/images/settings-window.png)
 
@@ -146,6 +160,31 @@ by Windows. When a break begins, it restores notifications. You can keep muting
 through short breaks and only unmute on a long break. Windows priority apps and
 contacts continue to follow your existing priority settings.
 
+## PC lock
+
+Taskbar Focus can end the working day by locking the PC. Choose the days and
+times in **Settings → PC lock**; every day is off at first.
+
+- **Before the cutoff** (30 minutes before the lock), a warning appears. You can
+  postpone the lock from the warning or the tray menu, up to twice a day, or skip
+  it from the tray menu.
+- **After the cutoff**, the lock can no longer be postponed or skipped.
+- **During the locked period** (15 minutes), unlocking shows how long is left and
+  locks the PC again after 10 seconds. On a normal day, **End locked period**
+  stops this.
+- **If you come back late**, within 30 minutes of the lock time, you get a
+  1-minute warning before the PC locks. On a normal day that warning offers
+  **Skip today**.
+
+Make a day **Strict** to hold yourself to it: after the cutoff, Exit, `--quit` and changes to
+that day's lock are unavailable until the locked period ends. Signing out,
+shutting down, Task Manager and your password always work.
+
+Locking pauses a running timer and restores notifications. The lock only happens
+while Taskbar Focus is running, so you may want **Start with Windows**, on the
+**General** page of Settings. Task Manager's startup list can still switch that
+off.
+
 ## Presets
 
 Taskbar Focus includes three presets:
@@ -182,6 +221,7 @@ taskbar-focus --toggle
 taskbar-focus --skip
 taskbar-focus --stop
 taskbar-focus --preset "Deep Work 90/15"
+taskbar-focus --postpone-lock
 taskbar-focus --quit
 ```
 
@@ -195,9 +235,12 @@ connections. It never requires administrator rights.
 Local files are stored in `%APPDATA%\taskbar-focus`:
 
 - `config.toml` contains settings and presets in plain text.
+- `lock.toml` contains the state of PC locks.
 - `activity.log` records application activity locally.
 
 ## Uninstall
+
+Turn off **Start with Windows** in Settings first, if you turned it on.
 
 With Scoop:
 

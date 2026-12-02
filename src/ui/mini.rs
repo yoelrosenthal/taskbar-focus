@@ -477,6 +477,18 @@ unsafe fn draw_clock_group(
     SelectObject(dc, old);
 }
 
+/// The size of the app icon for a window `w` wide whose content is `h` high,
+/// or `None` when the window is too narrow to spare the room. When the label
+/// is stacked above the clock the icon sits beside the label, at its size.
+fn icon_size(w: i32, h: i32, stacked: bool) -> Option<i32> {
+    let size = if stacked {
+        ((h as f32 * 0.15) as i32).clamp(16, 24)
+    } else {
+        ((h as f32 * 0.5).round() as i32).clamp(16, 32)
+    };
+    (w >= 130).then_some(size)
+}
+
 /// The longest variant that fits `max_w`, or `None` if even the shortest does
 /// not - in which case the coloured stripe carries the meaning on its own.
 unsafe fn pick_label(dc: HDC, font: HFONT, state: &State, max_w: i32) -> Option<String> {
@@ -537,6 +549,11 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
 
     let stripe_w = if stacked { 0 } else { (w / 40).clamp(3, 5) };
     let text_left = pad_x + stripe_w;
+    let icon = icon_size(w, h - bar_h, stacked);
+    let content_left = match icon {
+        Some(size) if !stacked => text_left + size + 6,
+        _ => text_left,
+    };
 
     // Rebuild the fonts only when the shape of the window or the length of the
     // string changes; measuring on every tick would be wasteful.
@@ -554,7 +571,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
             // Side-by-side: the clock takes the right half so the phase stays
             // readable next to it.
             let avail_h = (h - bar_h - 4).max(8);
-            let avail_w = ((w - text_left - pad_x) as f32 * 0.52) as i32;
+            let avail_w = ((w - content_left - pad_x) as f32 * 0.52) as i32;
             st.font = fit_font(mem, &time, avail_h, avail_w.max(8), 600);
             st.font_small = make_font((avail_h as f32 * 0.44) as i32, 500);
         }
@@ -564,8 +581,29 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     SetBkMode(mem, TRANSPARENT);
     let label_colour = if paused { accent } else { COLORREF(TEXT_DIM) };
 
+    if let Some(size) = icon {
+        let (x, y) = if stacked {
+            (pad_x, (h as f32 * 0.06) as i32)
+        } else {
+            (text_left, (h - bar_h - size) / 2)
+        };
+        let _ = DrawIconEx(
+            mem,
+            x,
+            y,
+            crate::ui::app_icon(size),
+            size,
+            size,
+            0,
+            None,
+            DI_NORMAL,
+        );
+    }
+
     if stacked {
-        if let Some(text) = pick_label(mem, st.font_small, state, w - pad_x * 2) {
+        let beside_icon = icon.map_or(0, |size| size + 6);
+        let label_w = w - (pad_x + beside_icon) * 2;
+        if let Some(text) = pick_label(mem, st.font_small, state, label_w) {
             let old_font = SelectObject(mem, st.font_small.into());
             SetTextColor(mem, label_colour);
             let mut lr = RECT {
@@ -616,8 +654,12 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
         // left. Letting both spans cover the full width made them overlap.
         let glyph_size = (((h - bar_h) as f32 * 0.42).round() as i32).clamp(6, 40);
         let group_w = text_width(mem, st.font, &time) + marks.advance(glyph_size);
-        let clock_left = (w - pad_x - group_w).max(text_left);
-        let label_left = text_left + 4;
+        let clock_left = (w - pad_x - group_w).max(content_left);
+        let label_left = if icon.is_some() {
+            content_left
+        } else {
+            text_left + 4
+        };
         let chosen = pick_label(mem, st.font_small, state, clock_left - 8 - label_left);
 
         draw_clock_group(
@@ -628,7 +670,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
             COLORREF(if idle { TEXT_DIM } else { TEXT }),
             accent,
             RECT {
-                left: text_left,
+                left: content_left,
                 top: 0,
                 right: w - pad_x,
                 bottom: h - bar_h,
@@ -786,6 +828,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+
+        WM_KEYDOWN | WM_SYSKEYDOWN if (*st.app).mini_key(wparam.0 as u32) => LRESULT(0),
 
         WM_RBUTTONUP | WM_CONTEXTMENU => {
             (*st.app).show_menu();

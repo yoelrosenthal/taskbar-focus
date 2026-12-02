@@ -6,16 +6,20 @@
 //!   timer         pure state machine (Idle / Focus / Break / Paused)
 //!   config        TOML settings and presets in %APPDATA%
 //!   session       restoring an interrupted interval after a restart
+//!   lock          pure PC lock engine, and its saved state
 //!   clock         elapsed-time source, immune to clock changes and sleep
 //!   cli           argument parsing, shared with the single-instance IPC
 //!   orchestrator  the seam: timer effects -> OS actions
 //!   os::dnd       Do Not Disturb control (see its module docs first!)
+//!   os::lock      locking the PC, and knowing whether it is locked
+//!   os::localtime local times, in the Windows format
+//!   os::autostart the optional Start with Windows value
 //!   os::sound     Windows scheme aliases for timer cues
 //!   ui            tray icon, alerts, settings window, message pump
 //! ```
 //!
 //! The dependency direction is strictly `ui -> orchestrator -> {timer, os}`;
-//! `timer` and `config` never reach into Windows, which is what makes them
+//! `timer`, `lock` and `config` never reach into Windows, which is what makes them
 //! testable on any machine.
 
 #![windows_subsystem = "windows"]
@@ -30,6 +34,7 @@ mod cli;
 mod clock;
 mod config;
 mod explain;
+mod lock;
 mod orchestrator;
 mod os;
 mod session;
@@ -80,7 +85,7 @@ fn main() {
     }
 
     let first_run = config::is_first_run();
-    let config = config::Config::load();
+    let (config, config_lost) = config::Config::load_checked();
     let timer = if config.behavior.restore_session_on_restart {
         session::restore().unwrap_or_default()
     } else {
@@ -95,7 +100,7 @@ fn main() {
             "recovery: previous run exited uncleanly with DND on -> {outcome:?}"
         ));
     }
-    if let Err(e) = ui::app::run(config, timer, command, first_run) {
+    if let Err(e) = ui::app::run(config, config_lost, timer, command, first_run) {
         report(&format!("{APP_NAME} failed to start: {e}"));
         std::process::exit(1);
     }

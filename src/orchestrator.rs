@@ -5,6 +5,8 @@
 //! decision ("should this event make a sound?", "does focus mute the machine?")
 //! in one readable place instead of scattered through window procedures.
 
+mod lock;
+
 use crate::cli::Command;
 use crate::clock::Clock;
 use crate::config::{Config, WakePolicy};
@@ -40,6 +42,12 @@ pub enum UiEvent {
     Refresh,
     /// A warning worth showing the user (a DND change that did not stick).
     Warn(String),
+    /// Something about a PC lock that Do Not Disturb must not hide.
+    Notice { title: String, body: String },
+    /// Close a completion alert without resuming the timer it paused.
+    CloseAlert,
+    /// Lock the PC, once no menu or dialog is in the way.
+    LockDue,
 }
 
 pub struct Orchestrator {
@@ -70,6 +78,7 @@ pub struct Orchestrator {
     pending_notifications: Vec<UiEvent>,
     /// Ticks to wait before reading the system state again.
     dnd_poll_in: u32,
+    lock: lock::LockControl,
 }
 
 /// How often the live Do Not Disturb state is re-read, in ticks - every two
@@ -87,8 +96,12 @@ const DND_POLL_TICKS: u32 = 4;
 const DND_ENGAGE_MARGIN: Duration = Duration::from_secs(1);
 
 impl Orchestrator {
-    pub fn new(config: Config, timer: Timer, dnd: DndWorker) -> Self {
+    /// Session notifications must already be registered; see `os::lock`.
+    ///
+    /// `config_lost` means the settings file could not be used.
+    pub fn new(mut config: Config, config_lost: bool, timer: Timer, dnd: DndWorker) -> Self {
         Orchestrator {
+            lock: lock::LockControl::new(&mut config, config_lost),
             config,
             timer,
             clock: Clock::new(),
@@ -173,6 +186,7 @@ impl Orchestrator {
                 }
                 return out;
             }
+            Command::PostponeLock => return self.postpone_lock(None),
 
             Command::Run | Command::Quit | Command::Help | Command::Version | Command::Explain => {
                 return Vec::new()
@@ -184,7 +198,7 @@ impl Orchestrator {
     /// Advance the timer. Called from the UI timer tick.
     pub fn tick(&mut self) -> Vec<UiEvent> {
         let elapsed = self.clock.tick(self.config.behavior.wake_policy);
-        let mut out = Vec::new();
+        let mut out = self.lock_tick();
 
         if self.dnd_poll_in == 0 {
             self.poll_dnd();
@@ -289,8 +303,11 @@ impl Orchestrator {
     }
 
     /// Replace settings and reconcile DND with the current timer phase.
-    pub fn replace_config(&mut self, config: Config) {
+    ///
+    /// Returns true when a lock change does not apply to the coming lock.
+    pub fn replace_config(&mut self, config: Config) -> bool {
         self.config = config;
+        let deferred = self.apply_lock_settings();
         if self.should_engage_dnd() {
             if !self.dnd_engage_requested && !self.dnd_release_pending {
                 self.dnd.engage();
@@ -299,10 +316,11 @@ impl Orchestrator {
         } else {
             self.request_dnd_release();
         }
+        deferred
     }
 
     fn should_engage_dnd(&self) -> bool {
-        if !self.config.dnd.enabled {
+        if !self.config.dnd.enabled || self.lock.dnd_suppressed() {
             return false;
         }
         match self.timer.state().phase() {
@@ -322,6 +340,12 @@ impl Orchestrator {
 
         let mut out = Vec::new();
         for e in &effects {
+            if matches!(
+                e,
+                Effect::Started(_) | Effect::Resumed(_) | Effect::WentIdle
+            ) {
+                self.lock.set_dnd_suppressed(false);
+            }
             match *e {
                 Effect::Started(Phase::Focus) => {
                     self.emit(

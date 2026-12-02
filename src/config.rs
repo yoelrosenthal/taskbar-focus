@@ -13,9 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::lock::settings::LockSettings;
 use crate::timer::{Phase, Plan};
 
-pub const APP_DIR: &str = "taskbar-focus";
+/// A debug build keeps its own files, so development never touches the
+/// settings of an installed copy.
+pub const APP_DIR: &str = if cfg!(debug_assertions) {
+    "taskbar-focus-dev"
+} else {
+    "taskbar-focus"
+};
 pub const CONFIG_FILE: &str = "config.toml";
 
 /// A named set of durations the user can switch between.
@@ -349,6 +356,106 @@ impl Default for Hotkeys {
     }
 }
 
+/// Keys that work only inside the app's own menu and windows, unlike the
+/// global [`Hotkeys`]. An empty value removes that one shortcut.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcuts {
+    pub enabled: bool,
+    pub menu: MenuKeys,
+    pub timer_window: TimerWindowKeys,
+    pub settings: SettingsKeys,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            menu: MenuKeys::default(),
+            timer_window: TimerWindowKeys::default(),
+            settings: SettingsKeys::default(),
+        }
+    }
+}
+
+/// One letter or digit for each line of the tray menu, chosen by pressing it
+/// while the menu is open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuKeys {
+    pub start_focus: String,
+    pub pause: String,
+    pub skip: String,
+    pub stop: String,
+    pub start_break: String,
+    pub preset: String,
+    pub postpone_lock: String,
+    pub skip_lock: String,
+    pub end_lock: String,
+    pub timer_window: String,
+    pub reset_window: String,
+    pub settings: String,
+    pub exit: String,
+}
+
+impl Default for MenuKeys {
+    fn default() -> Self {
+        Self {
+            start_focus: "F".into(),
+            pause: "P".into(),
+            skip: "N".into(),
+            stop: "T".into(),
+            start_break: "B".into(),
+            preset: "E".into(),
+            postpone_lock: "O".into(),
+            skip_lock: "L".into(),
+            end_lock: "D".into(),
+            timer_window: "W".into(),
+            reset_window: "Z".into(),
+            settings: "S".into(),
+            exit: "X".into(),
+        }
+    }
+}
+
+/// Keys of the compact timer window, like "Space".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimerWindowKeys {
+    pub start_pause: String,
+}
+
+impl Default for TimerWindowKeys {
+    fn default() -> Self {
+        Self {
+            start_pause: "Space".into(),
+        }
+    }
+}
+
+/// Keys of the settings window, like "Ctrl+K".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsKeys {
+    pub search: String,
+    pub save: String,
+    pub close: String,
+    pub next_page: String,
+    pub previous_page: String,
+}
+
+impl Default for SettingsKeys {
+    fn default() -> Self {
+        Self {
+            search: "Ctrl+K".into(),
+            save: "Ctrl+S".into(),
+            close: "Esc".into(),
+            next_page: "Ctrl+Tab".into(),
+            previous_page: "Ctrl+Shift+Tab".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -361,6 +468,8 @@ pub struct Config {
     pub alerts: Alerts,
     pub sounds: Sounds,
     pub hotkeys: Hotkeys,
+    pub shortcuts: Shortcuts,
+    pub lock: LockSettings,
 }
 
 impl Default for Config {
@@ -375,6 +484,8 @@ impl Default for Config {
             alerts: Alerts::default(),
             sounds: Sounds::default(),
             hotkeys: Hotkeys::default(),
+            shortcuts: Shortcuts::default(),
+            lock: LockSettings::default(),
         }
     }
 }
@@ -423,20 +534,30 @@ impl Config {
     /// unparseable. A corrupt file is renamed rather than deleted so the user
     /// can recover whatever was in it.
     pub fn load() -> Self {
+        Self::load_checked().0
+    }
+
+    /// [`Self::load`], and whether a file was there but could not be used. PC
+    /// locks must not be turned off by that.
+    pub fn load_checked() -> (Self, bool) {
         let path = match config_path() {
             Some(p) => p,
-            None => return Config::default(),
+            None => return (Config::default(), false),
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(_) => return Config::default(),
+            Err(e) => {
+                let there = e.kind() != std::io::ErrorKind::NotFound;
+                return (Config::default(), there);
+            }
         };
         match toml::from_str::<Config>(&text) {
             Ok(mut c) => {
                 if c.presets.is_empty() {
                     c.presets = default_presets();
                 }
-                c
+                c.lock.clamp();
+                (c, false)
             }
             Err(e) => {
                 eprintln!(
@@ -445,7 +566,7 @@ impl Config {
                     path.display()
                 );
                 let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
-                Config::default()
+                (Config::default(), true)
             }
         }
     }

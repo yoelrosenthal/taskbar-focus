@@ -52,6 +52,11 @@ impl Key {
     }
 
     pub fn get_binary(&self, value: &str) -> Option<Vec<u8>> {
+        self.get_typed(value).map(|(_, data)| data)
+    }
+
+    /// A value's data and its registry type.
+    fn get_typed(&self, value: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
         let v = wide(value);
         let mut size = 0u32;
         let mut ty = REG_VALUE_TYPE::default();
@@ -78,7 +83,7 @@ impl Key {
             .ok()
             .ok()?;
             buf.truncate(size as usize);
-            Some(buf)
+            Some((ty, buf))
         }
     }
 
@@ -100,6 +105,31 @@ impl Key {
             .ok()?;
         }
         (ty == REG_DWORD && size == std::mem::size_of_val(&data) as u32).then_some(data)
+    }
+
+    /// A `REG_SZ` value, or `None` when the value is missing or of another type.
+    pub fn get_string(&self, value: &str) -> Option<String> {
+        let (ty, bytes) = self.get_typed(value)?;
+        if ty != REG_SZ {
+            return None;
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    pub fn set_string(&self, value: &str, text: &str) -> bool {
+        let v = wide(value);
+        let data: Vec<u8> = wide(text).iter().flat_map(|u| u.to_le_bytes()).collect();
+        unsafe { RegSetValueExW(self.0, PCWSTR(v.as_ptr()), None, REG_SZ, Some(&data)) }.is_ok()
+    }
+
+    pub fn delete(&self, value: &str) -> bool {
+        let v = wide(value);
+        unsafe { RegDeleteValueW(self.0, PCWSTR(v.as_ptr())) }.is_ok()
     }
 
     pub fn set_binary(&self, value: &str, data: &[u8]) -> bool {

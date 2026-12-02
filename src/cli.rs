@@ -17,6 +17,8 @@ pub enum Command {
     Toggle,
     Skip,
     Preset(String),
+    /// Postpone today's PC lock.
+    PostponeLock,
     Quit,
     Help,
     Version,
@@ -40,6 +42,7 @@ impl Command {
             Command::Toggle => "toggle".into(),
             Command::Skip => "skip".into(),
             Command::Preset(n) => format!("preset:{n}"),
+            Command::PostponeLock => "postpone-lock".into(),
             Command::Quit => "quit".into(),
             Command::Help => "help".into(),
             Command::Version => "version".into(),
@@ -57,6 +60,7 @@ impl Command {
             "resume" => Command::Resume,
             "toggle" => Command::Toggle,
             "skip" => Command::Skip,
+            "postpone-lock" => Command::PostponeLock,
             "quit" => Command::Quit,
             "help" => Command::Help,
             "version" => Command::Version,
@@ -95,7 +99,9 @@ COMMANDS:
     --toggle            Start, pause or resume, depending on state
     --skip              End the current interval and move to the next
     --preset <NAME>     Switch to a named preset, e.g. --preset "Deep Work 90/15"
-    --quit              Exit the running instance
+    --postpone-lock     Postpone the next PC lock, before its cutoff
+    --quit              Exit the running instance. Refused after the cutoff of a
+                        strict lock, until its locked period ends
     --explain           Report exactly what this program does to your system,
                         including the real registry paths it would write.
                         Read-only: running it changes nothing.
@@ -123,6 +129,7 @@ where
         "--resume" => Command::Resume,
         "--toggle" => Command::Toggle,
         "--skip" | "--next" => Command::Skip,
+        "--postpone-lock" => Command::PostponeLock,
         "--quit" | "--exit" => Command::Quit,
         "-h" | "--help" | "/?" => Command::Help,
         "-V" | "--version" => Command::Version,
@@ -168,6 +175,7 @@ mod tests {
             Command::Toggle,
             Command::Skip,
             Command::Preset("Deep Work 90/15".into()),
+            Command::PostponeLock,
             Command::Quit,
             Command::Help,
             Command::Version,
