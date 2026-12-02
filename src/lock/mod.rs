@@ -19,7 +19,7 @@ mod tests;
 pub use occurrence::{Moment, Zone};
 pub use view::{Action, Card, CardKind, Status};
 
-use occurrence::{Countdown, Fixed, Occurrence, Period, Rules};
+use occurrence::{AwakeCountdown, Countdown, Fixed, Occurrence, Period, Rules};
 use serde::{Deserialize, Serialize};
 use settings::{weekday, Day, LockSettings, MINUTE};
 
@@ -366,7 +366,7 @@ impl Engine {
             Some(d) if step.witnessed(-d.remaining) && step.stayed => self.attempt(i, step, out),
             Some(_) if over => {}
             Some(_) => {
-                o.late_short = Some(Countdown::new(o.rules.relock_delay, now));
+                o.late_short = Some(AwakeCountdown::new(o.rules.relock_delay, now));
                 self.countdown_dismissed = false;
                 self.dirty = true;
             }

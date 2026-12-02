@@ -38,8 +38,10 @@ It is read-only and works without the app running. Full detail, including the
 complete Windows API inventory, is in `--explain`.
 
 Do Not Disturb is on by default and can be switched off: set `enabled = false`
-under `[dnd]` in the config and no registry write, service control or `ntdll`
-lookup occurs at all.
+under `[dnd]` in the config and no registry write or service control occurs,
+except once at startup to undo the changes of an earlier run that ended without
+restoring them. The read-only `ntdll` lookup also stops when both muted
+indicators (`mute_tray_icon` and `mute_window`) are off.
 
 PC locks are off until you switch on a day. They lock the PC with
 `LockWorkStation`, and lock it again if it is unlocked during the locked period. The

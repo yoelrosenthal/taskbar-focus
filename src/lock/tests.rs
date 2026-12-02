@@ -219,17 +219,19 @@ fn a_late_return_warning_is_not_renewed_by_sleeping() {
 }
 
 #[test]
-fn restarting_does_not_renew_the_short_countdown_of_a_late_return() {
+fn the_short_countdown_of_a_late_return_survives_sleep_and_restarts() {
     let s = settings(true);
     let mut pc = Pc::new(&s);
     pc.run_to(at(MONDAY, 17, 40));
     pc.sleep_to(at(MONDAY, 17, 50));
     pc.sleep_to(at(MONDAY, 17, 55));
-    let closed = pc.now.wall + 5_000;
-    pc.run_to(closed);
+    pc.run_to(pc.now.wall + 3_000);
+    assert!(!pc.sleep_to(pc.now.wall + 60_000).contains(&Effect::Lock));
+    let closed = pc.now.wall + 2_000;
+    assert!(!pc.run_to(closed).contains(&Effect::Lock));
     let restarted = closed + 2_000;
     let mut out = pc.reopen(restarted, &s);
-    out.extend(pc.run_to(restarted + 4_000));
+    out.extend(pc.run_to(restarted + 6_000));
     assert!(out.contains(&Effect::Lock));
 }
 

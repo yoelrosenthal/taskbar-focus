@@ -66,6 +66,38 @@ impl Countdown {
     }
 }
 
+/// Time left that passes only while the PC is awake, kept across restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwakeCountdown {
+    pub remaining: i64,
+    awake: i64,
+    sign_in: i64,
+}
+
+impl AwakeCountdown {
+    pub fn new(length: i64, now: Moment) -> Self {
+        AwakeCountdown {
+            remaining: length,
+            awake: now.awake,
+            sign_in: now.sign_in,
+        }
+    }
+
+    /// Counts awake time within one sign-in. After a new one it carries on
+    /// from where it was, without counting the time in between.
+    pub fn update(&mut self, now: Moment) {
+        if self.sign_in == now.sign_in && now.awake >= self.awake {
+            self.remaining -= now.awake - self.awake;
+        }
+        self.awake = now.awake;
+        self.sign_in = now.sign_in;
+    }
+
+    pub fn running(&self) -> bool {
+        self.remaining > 0
+    }
+}
+
 /// The moment of a lock, fixed at its cutoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fixed {
@@ -174,10 +206,11 @@ pub struct Occurrence {
     pub late: Option<Countdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<Period>,
-    /// The short countdown of a second late return. Saved, so that restarting
-    /// the app does not start it again.
+    /// The short countdown of a second late return. It runs only while the PC
+    /// is awake, so sleeping through it does not use it up, and it is saved,
+    /// so restarting the app does not start it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub late_short: Option<Countdown>,
+    pub late_short: Option<AwakeCountdown>,
 }
 
 impl Occurrence {
@@ -222,6 +255,9 @@ impl Occurrence {
         }
         if let Some(late) = self.late.as_mut() {
             cap(late, MINUTE);
+        }
+        if let Some(short) = self.late_short.as_mut() {
+            short.remaining = short.remaining.min(self.rules.relock_delay);
         }
         if let Some(f) = self.fixed.as_mut() {
             f.remaining = f.remaining.min(self.rules.cutoff);
