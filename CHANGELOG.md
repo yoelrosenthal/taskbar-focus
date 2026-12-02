@@ -10,6 +10,23 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.5.0] - 2026-12-02
+
+### Added
+
+- lock the PC at a set time, and a redesigned Settings window and tray menu
+
+### Fixed
+
+- count a late return's short countdown in awake time, and qualify the DND wording
+- address review of the PC lock pull request
+
+### Changed
+
+- Say that startup recovery is the one exception when Do Not Disturb is off
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.4.3...v0.5.0
+
 ## [0.4.3] - 2026-12-02
 
 ### Fixed
