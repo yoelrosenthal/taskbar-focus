@@ -79,7 +79,8 @@ pub fn log_dnd(engaging: bool, outcome: &str) {
 /// Record startup, so the log begins with context.
 pub fn log_start(dnd_enabled: bool) {
     log(&format!(
-        "start: taskbar-focus {} (pid {}), do-not-disturb integration {}",
+        "start: {} {} (pid {}), do-not-disturb integration {}",
+        crate::APP_NAME,
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         if dnd_enabled { "ENABLED" } else { "disabled" }

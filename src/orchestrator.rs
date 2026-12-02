@@ -78,8 +78,13 @@ pub struct Orchestrator {
 /// user toggles Do Not Disturb themselves.
 const DND_POLL_TICKS: u32 = 4;
 
-/// Time for Windows to render a submitted notification before DND can hide it.
-const DND_ENGAGE_GRACE: Duration = Duration::from_secs(2);
+/// Extra time, beyond the banner's own display time, before DND engages.
+///
+/// Engaging DND restarts the notification service, and that takes down a
+/// banner still on screen. Waiting two seconds was not enough: "Focus started"
+/// was delivered and then wiped about a second later, so it looked as if the
+/// app had stopped sending notifications at all.
+const DND_ENGAGE_MARGIN: Duration = Duration::from_secs(1);
 
 impl Orchestrator {
     pub fn new(config: Config, timer: Timer, dnd: DndWorker) -> Self {
@@ -266,7 +271,8 @@ impl Orchestrator {
             return;
         }
         if notification_sent {
-            self.dnd_engage_after = Some(Instant::now() + DND_ENGAGE_GRACE);
+            self.dnd_engage_after =
+                Some(Instant::now() + crate::os::notification_display_time() + DND_ENGAGE_MARGIN);
             return;
         }
         if self
@@ -444,7 +450,7 @@ impl Orchestrator {
     /// Longer form for the tray tooltip.
     pub fn tooltip(&self) -> String {
         match self.timer.state() {
-            State::Idle => "taskbar-focus - idle".into(),
+            State::Idle => "Idle".into(),
             State::Running {
                 phase, remaining, ..
             } => format!("{} - {} left", phase.label(), human_duration(*remaining)),

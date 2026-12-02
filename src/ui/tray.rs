@@ -8,8 +8,8 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND,
+    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -67,13 +67,18 @@ impl Tray {
 
     /// Show a notification. `NIIF_NOSOUND` because we play our own cue, and
     /// letting Windows add a second one is grating.
+    ///
+    /// The notification carries the application icon. Without `NIIF_USER`
+    /// Windows shows whatever the tray icon is at that moment, which is the
+    /// progress ring, often half drawn or faded.
     pub fn notify(&self, title: &str, body: &str) {
         if !self.added {
             return;
         }
         let mut data = self.base();
         data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_NOSOUND;
+        data.dwInfoFlags = NIIF_NOSOUND | NIIF_USER | NIIF_LARGE_ICON;
+        data.hBalloonIcon = crate::ui::app::shared_icon();
         fill(&mut data.szInfoTitle, title);
         fill(&mut data.szInfo, body);
         unsafe {

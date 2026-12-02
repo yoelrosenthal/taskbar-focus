@@ -285,7 +285,7 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
         };
         let _ = AdjustWindowRect(&mut rc, style, false);
 
-        let title = wide("Taskbar-Focus Settings");
+        let title = wide(&format!("{} Settings", crate::APP_NAME));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.as_pcwstr(),

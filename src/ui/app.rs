@@ -150,7 +150,7 @@ pub fn run(
         };
         RegisterClassW(&wc);
 
-        let title = wide("taskbar-focus");
+        let title = wide(crate::APP_NAME);
 
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -210,7 +210,7 @@ pub fn run(
 
         if first_run {
             app.tray.notify(
-                "taskbar-focus is running",
+                &format!("{} is running", crate::APP_NAME),
                 "Look for the ring icon in the notification area - click the ^ arrow \
                  and drag it onto the taskbar to keep it visible. Left-click starts a \
                  focus session; right-click opens the menu.",
@@ -338,7 +338,7 @@ impl App {
     fn refresh(&mut self) {
         let muted = self.orch.dnd_active();
         let visual = Visual::from_state(self.orch.timer.state());
-        let tooltip = self.orch.tooltip();
+        let tooltip = format!("{}\n{}", crate::APP_NAME, self.orch.tooltip());
         let icon_changed = self.last_visual != Some(visual) || self.current_icon.is_none();
         let tip_changed = tooltip != self.last_tooltip;
 
@@ -384,8 +384,10 @@ impl App {
             return;
         }
         if let Some(icon) = icon::render_mute_icon(icon::tray_icon_size()) {
-            self.mute_tray
-                .set(icon.handle(), "Notifications are muted - taskbar-focus");
+            self.mute_tray.set(
+                icon.handle(),
+                &format!("{}\nNotifications are muted", crate::APP_NAME),
+            );
             self.mute_icon = Some(icon);
         }
     }
@@ -403,7 +405,7 @@ impl App {
                 UiEvent::Alert { title, body, event } => visual_alerts.push((title, body, event)),
                 UiEvent::Refresh => {}
                 UiEvent::Warn(message) => {
-                    self.tray.notify("taskbar-focus", &message);
+                    self.tray.notify(crate::APP_NAME, &message);
                     notification_sent = true;
                 }
             }

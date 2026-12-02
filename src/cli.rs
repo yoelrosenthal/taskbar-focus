@@ -75,7 +75,7 @@ impl Command {
 }
 
 pub const HELP: &str = concat!(
-    "taskbar-focus ",
+    "Taskbar Focus ",
     env!("CARGO_PKG_VERSION"),
     r#" - a focus/Pomodoro timer for the Windows tray.
 
