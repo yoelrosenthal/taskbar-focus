@@ -64,7 +64,7 @@ fn action_rect() -> RECT {
     RECT {
         left: 24,
         top: H - 58,
-        right: 24 + 128,
+        right: 24 + 168,
         bottom: H - 22,
     }
 }
@@ -80,8 +80,10 @@ enum Which {
 }
 
 struct State {
+    eyebrow: String,
     title: String,
     body: String,
+    keep: String,
     action: String,
     font_eyebrow: HFONT,
     font_title: HFONT,
@@ -111,9 +113,39 @@ fn register() {
     });
 }
 
-/// Ask whether to go through with Stop/Skip. `true` means the user chose the
-/// destructive action. Escape and Enter keep the session running.
-pub fn ask(owner: HWND, title: &str, body: &str, action: &str) -> bool {
+/// What is asked, and what the two buttons say.
+pub struct Question<'a> {
+    pub eyebrow: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    /// The button that changes nothing.
+    pub keep: &'a str,
+    pub action: &'a str,
+}
+
+thread_local! {
+    /// The card currently waiting for an answer.
+    static OPEN: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
+}
+
+/// Whether a card is waiting for an answer.
+pub fn is_open() -> bool {
+    !OPEN.get().is_invalid()
+}
+
+/// Close an open card as if it had been declined.
+pub fn cancel() {
+    let open = OPEN.get();
+    if !open.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(open);
+        }
+    }
+}
+
+/// Ask before something that is hard to take back. `true` means the user chose
+/// the action. Escape and Enter decline.
+pub fn ask(owner: HWND, q: &Question) -> bool {
     register();
     unsafe {
         let Ok(instance) = GetModuleHandleW(None) else {
@@ -129,7 +161,7 @@ pub fn ask(owner: HWND, title: &str, body: &str, action: &str) -> bool {
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             wide(CLASS).as_pcwstr(),
-            wide("Strict focus").as_pcwstr(),
+            wide(q.title).as_pcwstr(),
             WS_POPUP | WS_VISIBLE,
             x,
             y,
@@ -153,9 +185,11 @@ pub fn ask(owner: HWND, title: &str, body: &str, action: &str) -> bool {
         );
 
         let st = Box::new(State {
-            title: title.to_string(),
-            body: body.to_string(),
-            action: action.to_string(),
+            eyebrow: q.eyebrow.to_string(),
+            title: q.title.to_string(),
+            body: q.body.to_string(),
+            keep: q.keep.to_string(),
+            action: q.action.to_string(),
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(26, FW_SEMIBOLD.0 as i32),
             font_body: make_font(16, FW_NORMAL.0 as i32),
@@ -165,15 +199,25 @@ pub fn ask(owner: HWND, title: &str, body: &str, action: &str) -> bool {
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         let _ = SetForegroundWindow(hwnd);
+        OPEN.set(hwnd);
 
         let mut msg = MSG::default();
-        while !finished && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                0 => {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                -1 => break,
+                _ => {}
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if !IsWindow(Some(hwnd)).as_bool() {
+            if finished || !IsWindow(Some(hwnd)).as_bool() {
                 break;
             }
         }
+        OPEN.set(HWND::default());
         accepted
     }
 }
@@ -243,31 +287,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             let stripe_brush = CreateSolidBrush(accent());
             FillRect(hdc, &stripe, stripe_brush);
-            let badge = RECT {
-                left: 24,
-                top: 26,
-                right: 30,
-                bottom: 50,
-            };
-            FillRect(hdc, &badge, stripe_brush);
             let _ = DeleteObject(stripe_brush.into());
 
             SetBkMode(hdc, TRANSPARENT);
-            let old = SelectObject(hdc, st.font_eyebrow.into());
-            SetTextColor(hdc, rgb(0xD2, 0xCB, 0xC4));
-            let mut eyebrow: Vec<u16> = "STRICT FOCUS".encode_utf16().collect();
-            let mut eyebrow_rc = RECT {
-                left: 44,
-                top: 26,
-                right: rc.right - 24,
-                bottom: 50,
-            };
-            DrawTextW(
+            crate::ui::paint_header(
                 hdc,
-                &mut eyebrow,
-                &mut eyebrow_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                RECT {
+                    left: 24,
+                    top: 26,
+                    right: rc.right - 24,
+                    bottom: 50,
+                },
+                st.font_eyebrow,
+                rgb(0xD2, 0xCB, 0xC4),
+                &st.eyebrow,
             );
+            let old = SelectObject(hdc, st.font_eyebrow.into());
 
             SelectObject(hdc, st.font_title.into());
             SetTextColor(hdc, rgb(0xF7, 0xF5, 0xF2));
@@ -300,7 +335,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 hdc,
                 keep_rect(),
                 keep_fill,
-                "Keep going",
+                &st.keep,
                 rgb(0x1C, 0x1A, 0x18),
                 st.font_body,
             );

@@ -11,32 +11,42 @@
 //! or everything matching the search box - and stacks them down the pane. That
 //! is what lets the search box reach across pages without rebuilding anything.
 //!
-//! The pane paints the cards, and the icon at the left of each one, itself.
-//! Windows has no control for either, and grouping the rows this way is what
-//! keeps a long page readable.
+//! The window is drawn in the Windows 11 style with [`crate::ui::fluent`]. The
+//! pane paints the cards, the icon at the left of each one and the frames of
+//! the text boxes itself, since Windows has no control for any of them.
+//! Checkboxes are drawn as switches and the footer buttons as Windows 11
+//! buttons through custom draw, so they stay real controls: clicking, the
+//! keyboard, their checked state and what screen readers say all keep working.
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetSysColor, GetSysColorBrush, GetTextFaceW, InvalidateRect,
-    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HPEN, LOGFONTW, PAINTSTRUCT, PS_SOLID,
-    TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, InvalidateRect,
+    PtInRect, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, HBRUSH, HDC, HFONT, LOGFONTW, PAINTSTRUCT, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDHORZ};
+use windows::Win32::System::SystemServices::SS_ENDELLIPSIS;
 use windows::Win32::UI::Controls::{
-    SetScrollInfo, BST_CHECKED, DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_SELECTED, TOOLTIPS_CLASSW,
-    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW,
-    WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
+    SetScrollInfo, BST_CHECKED, CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, NMCUSTOMDRAW, NM_CUSTOMDRAW,
+    ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
+    TTS_ALWAYSTIP, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{Config, LengthPreset, Preset, WakePolicy};
+use crate::config::{Config, LengthPreset, Preset, Shortcuts, WakePolicy};
+use crate::lock::settings::{DayLock, LockSettings};
+use crate::os::localtime::{format_time, parse_time, DAY_NAMES};
 use crate::ui::app::App;
+use crate::ui::fluent::{self, rect, rgb, Look, Shape};
+use crate::ui::shortcuts::{self, Place};
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusSettings";
@@ -96,8 +106,108 @@ const ID_HOTKEYS: usize = 160;
 const ID_HK_TOGGLE: usize = 161;
 const ID_HK_SKIP: usize = 162;
 
+/// The first of seven weekday checkboxes; times and strict switches follow.
+const ID_LOCK_DAY: usize = 170;
+const ID_LOCK_TIME: usize = 180;
+const ID_LOCK_STRICT: usize = 190;
+const ID_LOCK_NUMBER: usize = 200;
+const ID_AUTOSTART: usize = 210;
+const ID_KEYS: usize = 220;
+/// The first of the shortcut fields, one for each of [`shortcuts::ALL`].
+const ID_KEY: usize = 230;
+
+/// A whole-number lock setting: its label, limits, and where it is stored.
+struct LockNumber {
+    label: &'static str,
+    max: i64,
+    min: i64,
+    icon: &'static str,
+    desc: &'static str,
+    get: fn(&LockSettings) -> i64,
+    set: fn(&mut LockSettings, i64),
+}
+
+/// The whole-number lock settings, in page order. Those from
+/// [`FIRST_ADVANCED`] on go under Advanced.
+const LOCK_NUMBERS: [LockNumber; 8] = [
+    LockNumber {
+        label: "Cutoff (minutes)",
+        min: 0,
+        max: 720,
+        icon: "\u{E916}",
+        desc: "How long before a lock it can no longer be postponed or skipped.",
+        get: |s| s.cutoff_minutes,
+        set: |s, v| s.cutoff_minutes = v,
+    },
+    LockNumber {
+        label: "Postpone by (minutes)",
+        min: 1,
+        max: 240,
+        icon: "\u{E823}",
+        desc: "How much one postponement adds to the lock time.",
+        get: |s| s.postpone_minutes,
+        set: |s, v| s.postpone_minutes = v,
+    },
+    LockNumber {
+        label: "Postponements per day",
+        min: 0,
+        max: 10,
+        icon: "\u{E9D5}",
+        desc: "How often one day's lock can be postponed.",
+        get: |s| s.max_postponements,
+        set: |s, v| s.max_postponements = v,
+    },
+    LockNumber {
+        label: "Locked period (minutes)",
+        min: 0,
+        max: 120,
+        icon: "\u{E72E}",
+        desc: "Unlocking sooner locks the PC again. 0 locks once.",
+        get: |s| s.locked_minutes,
+        set: |s, v| s.locked_minutes = v,
+    },
+    LockNumber {
+        label: "Warn before cutoff (min)",
+        min: 0,
+        max: 120,
+        icon: "\u{EA8F}",
+        desc: "0 shows no warning before the cutoff.",
+        get: |s| s.warn_before_cutoff_minutes,
+        set: |s, v| s.warn_before_cutoff_minutes = v,
+    },
+    LockNumber {
+        label: "Warn before lock (min)",
+        min: 0,
+        max: 30,
+        icon: "\u{EA8F}",
+        desc: "No longer than the cutoff. 0 shows no warning.",
+        get: |s| s.warn_before_lock_minutes,
+        set: |s, v| s.warn_before_lock_minutes = v,
+    },
+    LockNumber {
+        label: "Return window (minutes)",
+        min: 0,
+        max: 240,
+        icon: "\u{E81C}",
+        desc: "Returning this long after a missed lock still locks the PC.",
+        get: |s| s.return_window_minutes,
+        set: |s, v| s.return_window_minutes = v,
+    },
+    LockNumber {
+        label: "Relock delay (seconds)",
+        min: 5,
+        max: 300,
+        icon: "\u{E916}",
+        desc: "Time between unlocking too early and locking again.",
+        get: |s| s.relock_delay_seconds,
+        set: |s, v| s.relock_delay_seconds = v,
+    },
+];
+const FIRST_ADVANCED: usize = 4;
+
 /// The pages, in the order they appear in the navigation list.
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 9] = [
+    "General",
     "Timer",
     "Sequence",
     "Notifications",
@@ -105,55 +215,66 @@ const PAGES: [&str; 7] = [
     "Sounds",
     "Timer window",
     "Hotkeys",
+    "PC lock",
 ];
 
-const PAGE_TIMER: usize = 0;
-const PAGE_SEQUENCE: usize = 1;
-const PAGE_NOTIFICATIONS: usize = 2;
-const PAGE_DND: usize = 3;
-const PAGE_SOUNDS: usize = 4;
-const PAGE_WINDOW: usize = 5;
-const PAGE_HOTKEYS: usize = 6;
+const PAGE_GENERAL: usize = 0;
+const PAGE_TIMER: usize = 1;
+const PAGE_SEQUENCE: usize = 2;
+const PAGE_NOTIFICATIONS: usize = 3;
+const PAGE_DND: usize = 4;
+const PAGE_SOUNDS: usize = 5;
+const PAGE_WINDOW: usize = 6;
+const PAGE_HOTKEYS: usize = 7;
+const PAGE_LOCK: usize = 8;
 
-/// The surfaces the window paints for itself.
-///
-/// The rest of the window already assumes the classic light system colours -
-/// its background is `COLOR_WINDOW` - so these are fixed values chosen to sit
-/// against them rather than system colours, which carry no notion of a card.
-/// `COLORREF` is `0x00BBGGRR`.
-const SIDEBAR_BG: u32 = 0x00F3F3F3;
-const PAGE_BG: u32 = 0x00F7F7F7;
-const CARD_BG: u32 = 0x00FFFFFF;
-const CARD_EDGE: u32 = 0x00E3E3E3;
-const NAV_SELECTED: u32 = 0x00E8E8E8;
-
-const CLIENT_W: i32 = 660;
-const CLIENT_H: i32 = 496;
-const PAD: i32 = 12;
-const SIDEBAR_W: i32 = 168;
-const NAV_ROW: i32 = 28;
-const CONTENT_X: i32 = SIDEBAR_W + 16;
-const PANE_Y: i32 = 48;
-const FOOTER_H: i32 = 78;
+const CLIENT_W: i32 = 900;
+const CLIENT_H: i32 = 640;
+const PAD: i32 = 4;
+const SIDEBAR_W: i32 = 248;
+const NAV_ROW: i32 = 36;
+const NAV_Y: i32 = 72;
+/// The search box's frame, which is painted around a borderless edit control.
+const SEARCH_BOX: RECT = rect(12, 20, SIDEBAR_W - 12, 52);
+const CONTENT_X: i32 = SIDEBAR_W + 4;
+const TITLE_Y: i32 = 20;
+const PANE_Y: i32 = 76;
+const FOOTER_H: i32 = 64;
 const FOOTER_Y: i32 = CLIENT_H - FOOTER_H;
-const PANE_W: i32 = CLIENT_W - CONTENT_X - PAD;
-const PANE_H: i32 = FOOTER_Y - PANE_Y - PAD;
+const PANE_W: i32 = CLIENT_W - CONTENT_X - 8;
+const PANE_H: i32 = FOOTER_Y - PANE_Y;
 /// Usable width inside the pane, leaving room for the scroll bar.
-const ITEM_W: i32 = PANE_W - 26;
-/// Width of the caption to the left of an edit box or a drop-down.
-const CAP_W: i32 = 150;
-/// Inset of a control from the edge of its card.
-const CARD_X: i32 = 12;
-/// Space above and below the contents of a card.
-const CARD_Y: i32 = 11;
-/// The column an icon occupies at the left of a card, gap included.
-const ICON_W: i32 = 30;
-const H: i32 = 22;
+const ITEM_W: i32 = PANE_W - 17 - 20;
+/// Width a caption is created with; layout gives it its real width.
+const CAP_W: i32 = 300;
+/// Left edge of a card's icon.
+const CARD_X: i32 = 16;
+/// Least space above and below the contents of a card.
+const CARD_Y: i32 = 14;
+/// Left edge of a card's caption and description.
+const TEXT_X: i32 = 56;
+/// Width of a text box or a drop-down at the right of a card.
+const FIELD_W: i32 = 200;
+/// Width of a switch together with its On or Off.
+const SWITCH_CTL_W: i32 = 92;
+/// Height of a text box, a drop-down or a switch's control.
+const FIELD_H: i32 = 32;
+/// Height of the text line inside a text box.
+const EDIT_H: i32 = 20;
+/// Space between neighbouring cards.
+const GAP: i32 = 4;
+/// Extra left inset of an option nested under the switch that governs it.
+const INDENT: i32 = 32;
+/// Added to a control's id to give its caption, and its description, an id of
+/// their own, so they can be greyed out with it.
+const CAPTION_ID: usize = 10_000;
+const DESC_ID: usize = 20_000;
 
-/// The icon for each page, in the same order as [`PAGES`]: stopwatch, repeat,
-/// bell, moon, speaker, monitor, keyboard.
-const PAGE_ICONS: [&str; 7] = [
-    "\u{E916}", "\u{E8EE}", "\u{EA8F}", "\u{E708}", "\u{E767}", "\u{E7F4}", "\u{E765}",
+/// The icon for each page, in the same order as [`PAGES`]: gear, stopwatch,
+/// repeat, bell, moon, speaker, monitor, keyboard, padlock.
+const PAGE_ICONS: [&str; 9] = [
+    "\u{E713}", "\u{E916}", "\u{E8EE}", "\u{EA8F}", "\u{E708}", "\u{E767}", "\u{E7F4}", "\u{E765}",
+    "\u{E72E}",
 ];
 
 /// What a row in the settings pane looks like, which decides how it is laid
@@ -169,6 +290,8 @@ enum Kind {
     Field,
     /// A grey paragraph explaining a whole group. Not on a card.
     Note,
+    /// A weekday: its switch, lock time and strict switch on one line.
+    Day,
 }
 
 /// How a static control wants to be painted: which surface it sits on, and
@@ -184,6 +307,8 @@ mod paint_as {
     pub const PAGE_GREY: isize = 3;
     /// Secondary text on the window background, outside the pane.
     pub const WINDOW_GREY: isize = 4;
+    /// The text of a text box, which sits on the box's own white.
+    pub const FIELD: isize = 5;
 }
 
 /// One row of the settings pane.
@@ -193,11 +318,17 @@ struct Item {
     /// shown during a search when any of its rows matched.
     section: usize,
     kind: Kind,
+    /// The switch, text box or drop-down; the static of a header or a note; the
+    /// day's own switch for a [`Kind::Day`].
     hwnd: HWND,
-    /// The caption of a [`Kind::Field`], otherwise invalid.
+    /// The caption at the left of the card, the day's name for a
+    /// [`Kind::Day`], otherwise invalid.
     caption: HWND,
-    /// The grey one-liner under the control, otherwise invalid.
+    /// The grey text under the caption, otherwise invalid.
     desc: HWND,
+    /// The time box and the strict switch of a [`Kind::Day`], otherwise
+    /// invalid.
+    day_controls: [HWND; 2],
     /// The glyph drawn in the card's icon column. Empty for rows with no card.
     icon: &'static str,
     /// Extra left inset, used to nest options under the switch that governs
@@ -207,8 +338,6 @@ struct Item {
     /// told the height of its *open* list; Windows shrinks the closed control
     /// to one row itself.
     ctl_h: i32,
-    /// Height of a [`Kind::Note`] in text lines.
-    lines: i32,
     /// Everything a search matches against, already lowercased.
     search: String,
 }
@@ -218,30 +347,42 @@ struct Item {
 struct Card {
     rect: RECT,
     icon: &'static str,
+    /// The row's control, whose being disabled greys the icon.
+    control: HWND,
+    /// Whether clicking anywhere on the card flips its switch.
+    toggles: bool,
+}
+
+/// The painted frame of a text box, in content coordinates, and its edit
+/// control.
+struct Field {
+    rect: RECT,
+    edit: HWND,
 }
 
 struct State {
     app: *mut App,
     font: HFONT,
+    /// For descriptions, notes and the status line.
+    small: HFONT,
     bold: HFONT,
     title: HFONT,
-    /// Segoe UI Emoji, for the glyph at the left of every card and page.
+    /// The system icon font, for the glyph at the left of every card and page.
     icons: HFONT,
     tooltip: HWND,
     /// The scrolling container holding every setting.
     pane: HWND,
-    sidebar: HBRUSH,
     page_bg: HBRUSH,
     card: HBRUSH,
-    card_pen: HPEN,
-    nav_selected: HBRUSH,
-    nav_selected_pen: HPEN,
-    accent: HBRUSH,
-    accent_pen: HPEN,
+    field: HBRUSH,
+    /// The user's accent colour, as `0xRRGGBB`.
+    accent: u32,
     items: Vec<Item>,
     /// The card behind each visible row, in content coordinates. Rows that are
     /// hidden, or that have no card, are not in here.
     cards: Vec<Card>,
+    /// The frames of the visible text boxes.
+    fields: Vec<Field>,
     page: usize,
     scroll: i32,
     /// Height of the currently laid out page, for the scroll range.
@@ -263,7 +404,6 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             lpszClassName: class.as_pcwstr(),
             hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
             hIcon: crate::ui::app::shared_icon(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
             ..Default::default()
         });
 
@@ -325,26 +465,23 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             .position(|p| p.name == config.preset().name)
             .unwrap_or(0);
 
-        let (font, bold, title_font, icon_font) = gui_fonts();
-        let accent = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
+        let fonts = gui_fonts();
         let ptr = Box::into_raw(Box::new(State {
             app,
-            font,
-            bold,
-            title: title_font,
-            icons: icon_font,
+            font: fonts.body,
+            small: fonts.small,
+            bold: fonts.bold,
+            title: fonts.title,
+            icons: fonts.icons,
             tooltip: make_tooltip(hwnd),
             pane,
-            sidebar: CreateSolidBrush(COLORREF(SIDEBAR_BG)),
-            page_bg: CreateSolidBrush(COLORREF(PAGE_BG)),
-            card: CreateSolidBrush(COLORREF(CARD_BG)),
-            card_pen: CreatePen(PS_SOLID, 1, COLORREF(CARD_EDGE)),
-            nav_selected: CreateSolidBrush(COLORREF(NAV_SELECTED)),
-            nav_selected_pen: CreatePen(PS_SOLID, 1, COLORREF(NAV_SELECTED)),
-            accent: CreateSolidBrush(accent),
-            accent_pen: CreatePen(PS_SOLID, 1, accent),
+            page_bg: CreateSolidBrush(rgb(fluent::BACKGROUND)),
+            card: CreateSolidBrush(rgb(fluent::CARD)),
+            field: CreateSolidBrush(rgb(fluent::FIELD)),
+            accent: fluent::accent(),
             items: Vec::new(),
             cards: Vec::new(),
+            fields: Vec::new(),
             page: 0,
             scroll: 0,
             content_h: 0,
@@ -365,9 +502,17 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
     }
 }
 
-/// The standard UI font, a bold variant for section captions, a larger one for
-/// the page title, and the system icon font.
-fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
+/// The fonts of the settings window, in the sizes Windows 11 uses: 14 pixel
+/// body text, 12 pixel secondary text and a 28 pixel page title.
+struct Fonts {
+    body: HFONT,
+    small: HFONT,
+    bold: HFONT,
+    title: HFONT,
+    icons: HFONT,
+}
+
+fn gui_fonts() -> Fonts {
     unsafe {
         let mut ncm = NONCLIENTMETRICSW {
             cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -380,68 +525,44 @@ fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .is_ok();
-        let lf: LOGFONTW = if ok {
+        let base: LOGFONTW = if ok {
             ncm.lfMessageFont
         } else {
             LOGFONTW::default()
         };
-        let mut bold_lf = lf;
-        bold_lf.lfWeight = 600;
-        let mut title_lf = lf;
-        title_lf.lfWeight = 600;
-        title_lf.lfHeight = title_lf.lfHeight * 3 / 2;
-        let mut icon_lf = lf;
+        let sized = |height: i32, weight: i32, faces: &[&str]| {
+            let mut lf = base;
+            lf.lfHeight = -height;
+            lf.lfWeight = weight;
+            text_font(&lf, faces)
+        };
+        let text = ["Segoe UI Variable Text", "Segoe UI"];
+        let display = ["Segoe UI Variable Display", "Segoe UI"];
+        let mut icon_lf = base;
+        icon_lf.lfHeight = -16;
         icon_lf.lfWeight = 400;
-        icon_lf.lfHeight = icon_lf.lfHeight * 7 / 5;
-        (
-            CreateFontIndirectW(&lf),
-            CreateFontIndirectW(&bold_lf),
-            CreateFontIndirectW(&title_lf),
-            icon_font(&icon_lf),
-        )
+        Fonts {
+            body: sized(14, 400, &text),
+            small: sized(12, 400, &text),
+            bold: sized(14, 600, &text),
+            title: sized(28, 600, &display),
+            icons: fluent::icon_font(&icon_lf),
+        }
     }
 }
 
-/// The system icon font, which is where the glyphs in this window come from.
-///
-/// Windows 11 ships Segoe Fluent Icons and Windows 10 shipped Segoe MDL2
-/// Assets; the two use the same code points for the glyphs used here. GDI
-/// substitutes silently when a face is missing, drawing empty boxes, so each
-/// candidate is asked for by name and then checked against what was actually
-/// created.
-unsafe fn icon_font(base: &LOGFONTW) -> HFONT {
-    for face in ["Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"] {
+/// The first of `faces` that is installed, or the message font's own face.
+unsafe fn text_font(base: &LOGFONTW, faces: &[&str]) -> HFONT {
+    for face in faces {
         let mut lf = *base;
-        set_face(&mut lf, face);
+        fluent::set_face(&mut lf, face);
         let font = CreateFontIndirectW(&lf);
-        if font_is(font, face) {
+        if fluent::font_is(font, face) {
             return font;
         }
         let _ = DeleteObject(font.into());
     }
     CreateFontIndirectW(base)
-}
-
-/// Whether `font` really is the typeface it asked for.
-unsafe fn font_is(font: HFONT, face: &str) -> bool {
-    let hdc = GetDC(None);
-    if hdc.is_invalid() {
-        return false;
-    }
-    let old = SelectObject(hdc, font.into());
-    let mut name = [0u16; 32];
-    let n = GetTextFaceW(hdc, Some(&mut name));
-    SelectObject(hdc, old);
-    ReleaseDC(None, hdc);
-    n > 1 && String::from_utf16_lossy(&name[..n as usize - 1]) == face
-}
-
-/// Name the typeface a font description asks for.
-fn set_face(lf: &mut LOGFONTW, name: &str) {
-    lf.lfFaceName = [0; 32];
-    for (slot, ch) in lf.lfFaceName.iter_mut().zip(name.encode_utf16()) {
-        *slot = ch;
-    }
 }
 
 unsafe fn make_tooltip(parent: HWND) -> HWND {
@@ -551,6 +672,7 @@ unsafe fn painted_as(h: HWND, how: isize) {
 struct Rows {
     pane: HWND,
     font: HFONT,
+    small: HFONT,
     bold: HFONT,
     tooltip: HWND,
     page: usize,
@@ -570,24 +692,18 @@ impl Rows {
             0,
             0,
             ITEM_W,
-            20,
+            22,
             0,
             self.bold,
         );
         painted_as(h, paint_as::PAGE);
-        self.push(
-            Kind::Header,
-            h,
-            HWND::default(),
-            HWND::default(),
-            "",
-            0,
-            20,
-            0,
-            title,
-            "",
-            "",
-        );
+        self.push(Row {
+            kind: Kind::Header,
+            hwnd: h,
+            ctl_h: 22,
+            label: title,
+            ..Row::default()
+        });
     }
 
     unsafe fn check(
@@ -602,7 +718,7 @@ impl Rows {
         self.check_at(icon, 0, id, label, on, desc, help);
     }
 
-    /// A checkbox nested under the switch above it.
+    /// A switch nested under the switch above it.
     unsafe fn sub_check(
         &mut self,
         icon: &'static str,
@@ -611,9 +727,11 @@ impl Rows {
         on: bool,
         help: &str,
     ) {
-        self.check_at(icon, 22, id, label, on, "", help);
+        self.check_at(icon, INDENT, id, label, on, "", help);
     }
 
+    /// A checkbox, drawn as a switch at the right of its card. It keeps its
+    /// label as its text, which is what a screen reader announces.
     #[allow(clippy::too_many_arguments)]
     unsafe fn check_at(
         &mut self,
@@ -625,6 +743,26 @@ impl Rows {
         desc: &str,
         help: &str,
     ) {
+        let h = self.switch(id, label, on, SWITCH_CTL_W);
+        tip(self.tooltip, h, help);
+        let caption = self.caption(label, id);
+        let d = self.description(desc, id);
+        self.push(Row {
+            kind: Kind::Check,
+            hwnd: h,
+            caption,
+            desc: d,
+            icon,
+            indent,
+            ctl_h: FIELD_H,
+            label,
+            description: desc,
+            help,
+            ..Row::default()
+        });
+    }
+
+    unsafe fn switch(&self, id: usize, label: &str, on: bool, width: i32) -> HWND {
         let h = ctl(
             self.pane,
             WC_BUTTONW,
@@ -632,32 +770,32 @@ impl Rows {
             WINDOW_STYLE(BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0),
             0,
             0,
-            ITEM_W,
-            20,
+            width,
+            FIELD_H,
             id,
             self.font,
         );
-        SendMessageW(
-            h,
-            BM_SETCHECK,
-            Some(WPARAM(if on { BST_CHECKED.0 as usize } else { 0 })),
-            None,
-        );
-        tip(self.tooltip, h, help);
-        let d = self.description(desc);
-        self.push(
-            Kind::Check,
-            h,
-            HWND::default(),
-            d,
-            icon,
-            indent,
-            20,
+        let state = if on { BST_CHECKED.0 as usize } else { 0 };
+        SendMessageW(h, BM_SETCHECK, Some(WPARAM(state)), None);
+        h
+    }
+
+    /// A borderless edit control; the pane paints its frame.
+    unsafe fn edit(&self, id: usize, value: &str, width: i32) -> HWND {
+        let e = ctl(
+            self.pane,
+            WC_EDITW,
+            value,
+            WINDOW_STYLE(WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
             0,
-            label,
-            desc,
-            help,
+            0,
+            width,
+            EDIT_H,
+            id,
+            self.font,
         );
+        painted_as(e, paint_as::FIELD);
+        e
     }
 
     unsafe fn field(
@@ -669,22 +807,22 @@ impl Rows {
         desc: &str,
         help: &str,
     ) {
-        let e = ctl(
-            self.pane,
-            WC_EDITW,
-            value,
-            WINDOW_STYLE(WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
-            0,
-            0,
-            100,
-            H,
-            id,
-            self.font,
-        );
+        let caption = self.caption(label, id);
+        let e = self.edit(id, value, FIELD_W);
         tip(self.tooltip, e, help);
-        let c = self.caption(label);
-        let d = self.description(desc);
-        self.push(Kind::Field, e, c, d, icon, 0, H, 0, label, desc, help);
+        let d = self.description(desc, id);
+        self.push(Row {
+            kind: Kind::Field,
+            hwnd: e,
+            caption,
+            desc: d,
+            icon,
+            ctl_h: EDIT_H,
+            label,
+            description: desc,
+            help,
+            ..Row::default()
+        });
     }
 
     /// A drop-down. `options` are added in order and `selected` is preselected.
@@ -699,6 +837,7 @@ impl Rows {
         desc: &str,
         help: &str,
     ) {
+        let caption = self.caption(label, id);
         let h = ctl(
             self.pane,
             WC_COMBOBOXW,
@@ -706,11 +845,18 @@ impl Rows {
             WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0),
             0,
             0,
-            100,
-            200,
+            FIELD_W,
+            240,
             id,
             self.font,
         );
+        SendMessageW(
+            h,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(FIELD_H as isize - 6)),
+        );
+        SendMessageW(h, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(24)));
         for o in options {
             let t = wide(o);
             SendMessageW(
@@ -722,61 +868,47 @@ impl Rows {
         }
         SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected)), None);
         tip(self.tooltip, h, help);
-        let c = self.caption(label);
-        let d = self.description(desc);
-        self.push(Kind::Field, h, c, d, icon, 0, 200, 0, label, desc, help);
-    }
-
-    unsafe fn note(&mut self, text: &str, lines: i32) {
-        let h = ctl(
-            self.pane,
-            WC_STATICW,
-            text,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            ITEM_W,
-            15 * lines,
-            0,
-            self.font,
-        );
-        painted_as(h, paint_as::PAGE_GREY);
-        self.push(
-            Kind::Note,
-            h,
-            HWND::default(),
-            HWND::default(),
-            "",
-            0,
-            15 * lines,
-            lines,
-            text,
-            "",
-            "",
-        );
-    }
-
-    unsafe fn caption(&self, label: &str) -> HWND {
-        let h = ctl(
-            self.pane,
-            WC_STATICW,
+        let d = self.description(desc, id);
+        self.push(Row {
+            kind: Kind::Field,
+            hwnd: h,
+            caption,
+            desc: d,
+            icon,
+            ctl_h: 240,
             label,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            CAP_W,
-            H,
-            0,
-            self.font,
-        );
-        painted_as(h, paint_as::CARD);
-        h
+            description: desc,
+            help,
+            ..Row::default()
+        });
     }
 
-    unsafe fn description(&self, text: &str) -> HWND {
-        if text.is_empty() {
-            return HWND::default();
-        }
+    /// One weekday's lock, on a single line.
+    unsafe fn day(&mut self, index: usize, lock: &DayLock) {
+        let name = DAY_NAMES[index];
+        let on = self.switch(ID_LOCK_DAY + index, name, lock.enabled, 48);
+        tip(self.tooltip, on, "Lock the PC on this day.");
+        let caption = self.caption(name, ID_LOCK_DAY + index);
+        let time = self.edit(ID_LOCK_TIME + index, &format_time(lock.time), 100);
+        tip(self.tooltip, time, "For example 5:45 PM or 17:45.");
+        let strict = self.switch(ID_LOCK_STRICT + index, "Strict", lock.strict, 104);
+        let help = "After the cutoff, Exit is refused and this day's lock cannot be \
+                    changed until its locked period ends.";
+        tip(self.tooltip, strict, help);
+        self.push(Row {
+            kind: Kind::Day,
+            hwnd: on,
+            caption,
+            day_controls: [time, strict],
+            ctl_h: FIELD_H,
+            label: name,
+            description: "lock time strict",
+            help,
+            ..Row::default()
+        });
+    }
+
+    unsafe fn note(&mut self, text: &str) {
         let h = ctl(
             self.pane,
             WC_STATICW,
@@ -787,28 +919,59 @@ impl Rows {
             ITEM_W,
             16,
             0,
+            self.small,
+        );
+        painted_as(h, paint_as::PAGE_GREY);
+        self.push(Row {
+            kind: Kind::Note,
+            hwnd: h,
+            label: text,
+            ..Row::default()
+        });
+    }
+
+    /// The visible label of a row. It must be created just before the row's
+    /// text box or drop-down, which screen readers name after the label
+    /// preceding it.
+    unsafe fn caption(&self, label: &str, id: usize) -> HWND {
+        let h = ctl(
+            self.pane,
+            WC_STATICW,
+            label,
+            WINDOW_STYLE(SS_ENDELLIPSIS.0),
+            0,
+            0,
+            CAP_W,
+            EDIT_H,
+            id + CAPTION_ID,
             self.font,
+        );
+        painted_as(h, paint_as::CARD);
+        h
+    }
+
+    unsafe fn description(&self, text: &str, id: usize) -> HWND {
+        if text.is_empty() {
+            return HWND::default();
+        }
+        let h = ctl(
+            self.pane,
+            WC_STATICW,
+            text,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            CAP_W,
+            16,
+            id + DESC_ID,
+            self.small,
         );
         painted_as(h, paint_as::CARD_GREY);
         h
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        kind: Kind,
-        hwnd: HWND,
-        caption: HWND,
-        desc: HWND,
-        icon: &'static str,
-        indent: i32,
-        ctl_h: i32,
-        lines: i32,
-        label: &str,
-        description: &str,
-        help: &str,
-    ) {
-        let section = if kind == Kind::Header {
+    fn push(&mut self, row: Row) {
+        let section = if row.kind == Kind::Header {
             self.items.len()
         } else {
             self.section
@@ -821,20 +984,53 @@ impl Rows {
         self.items.push(Item {
             page: self.page,
             section,
-            kind,
-            hwnd,
-            caption,
-            desc,
-            icon,
-            indent,
-            ctl_h,
-            lines,
             search: format!(
                 "{} {} {} {} {}",
-                PAGES[self.page], heading, label, description, help
+                PAGES[self.page], heading, row.label, row.description, row.help
             )
             .to_lowercase(),
+            kind: row.kind,
+            hwnd: row.hwnd,
+            caption: row.caption,
+            desc: row.desc,
+            day_controls: row.day_controls,
+            icon: row.icon,
+            indent: row.indent,
+            ctl_h: row.ctl_h,
         });
+    }
+}
+
+/// What [`Rows::push`] needs to know about a new row.
+struct Row<'a> {
+    kind: Kind,
+    hwnd: HWND,
+    caption: HWND,
+    desc: HWND,
+    day_controls: [HWND; 2],
+    icon: &'static str,
+    indent: i32,
+    ctl_h: i32,
+    label: &'a str,
+    description: &'a str,
+    help: &'a str,
+}
+
+impl Default for Row<'_> {
+    fn default() -> Self {
+        Row {
+            kind: Kind::Note,
+            hwnd: HWND::default(),
+            caption: HWND::default(),
+            desc: HWND::default(),
+            day_controls: [HWND::default(); 2],
+            icon: "",
+            indent: 0,
+            ctl_h: 0,
+            label: "",
+            description: "",
+            help: "",
+        }
     }
 }
 
@@ -845,15 +1041,20 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         hwnd,
         WC_EDITW,
         "",
-        WINDOW_STYLE(WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
-        PAD,
-        PAD + 2,
-        SIDEBAR_W - PAD * 2,
-        24,
+        WINDOW_STYLE(WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+        SEARCH_BOX.left + 12,
+        SEARCH_BOX.top + (FIELD_H - EDIT_H) / 2,
+        SEARCH_BOX.right - SEARCH_BOX.left - 44,
+        EDIT_H,
         ID_SEARCH,
         f,
     );
-    let cue = wide("Search settings");
+    painted_as(search, paint_as::FIELD);
+    let keys = &cfg.shortcuts;
+    let cue = wide(&format!(
+        "Search settings{}",
+        key_hint(keys, &keys.settings.search)
+    ));
     SendMessageW(
         search,
         EM_SETCUEBANNER,
@@ -879,7 +1080,7 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
                 | LBS_NOINTEGRALHEIGHT as u32,
         ),
         8,
-        PANE_Y,
+        NAV_Y,
         SIDEBAR_W - 16,
         NAV_ROW * PAGES.len() as i32,
         ID_NAV,
@@ -907,44 +1108,31 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         WC_STATICW,
         PAGES[0],
         WINDOW_STYLE(WS_VISIBLE.0),
-        CONTENT_X + 34,
-        PAD + 2,
-        PANE_W - 34,
-        26,
+        CONTENT_X,
+        TITLE_Y,
+        PANE_W,
+        40,
         ID_TITLE,
         st.title,
     );
     painted_as(title, paint_as::PAGE);
 
-    ctl(
-        hwnd,
-        WC_STATICW,
-        "",
-        WINDOW_STYLE(WS_VISIBLE.0 | SS_ETCHEDHORZ.0),
-        0,
-        FOOTER_Y,
-        CLIENT_W,
-        2,
-        0,
-        f,
-    );
-
     let status = ctl(
         hwnd,
         WC_STATICW,
         "",
-        WINDOW_STYLE(WS_VISIBLE.0 | SS_ENDELLIPSIS.0),
-        PAD,
-        FOOTER_Y + 14,
-        CLIENT_W - PAD * 2,
-        18,
+        WINDOW_STYLE(WS_VISIBLE.0),
+        20,
+        FOOTER_Y - 52,
+        SIDEBAR_W - 40,
+        36,
         ID_STATUS,
-        f,
+        st.small,
     );
     painted_as(status, paint_as::WINDOW_GREY);
 
     let tooltip = st.tooltip;
-    let by = CLIENT_H - PAD - 30;
+    let by = FOOTER_Y + (FOOTER_H - FIELD_H) / 2;
     let b = |x: i32, w: i32, text: &str, id: usize, help: &str| {
         let h = ctl(
             hwnd,
@@ -954,34 +1142,41 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
             x,
             by,
             w,
-            30,
+            FIELD_H,
             id,
             f,
         );
         tip(tooltip, h, help);
     };
-    b(PAD, 124, "Restore defaults", ID_DEFAULTS,
+    b(20, 140, "Restore defaults", ID_DEFAULTS,
         "Reset every setting on this window to its original value. Nothing is saved until you press Save.");
+    let right = CLIENT_W - 20;
     b(
-        CLIENT_W - PAD - 88 - 8 - 88 - 8 - 150,
-        150,
+        right - 104 - 8 - 104 - 8 - 168,
+        168,
         "Save as new preset",
         ID_SAVE_AS,
         "Keep the current preset untouched and store these timer lengths under the name above.",
     );
     b(
-        CLIENT_W - PAD - 88 - 8 - 88,
-        88,
+        right - 104 - 8 - 104,
+        104,
         "Save",
         ID_SAVE,
-        "Apply these settings and close.",
+        &format!(
+            "Apply these settings and close.{}",
+            key_hint(keys, &keys.settings.save)
+        ),
     );
     b(
-        CLIENT_W - PAD - 88,
-        88,
+        right - 104,
+        104,
         "Cancel",
         ID_CANCEL,
-        "Close without saving.",
+        &format!(
+            "Close without saving.{}",
+            key_hint(keys, &keys.settings.close)
+        ),
     );
 
     let empty = ctl(
@@ -994,13 +1189,14 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         ITEM_W,
         20,
         ID_EMPTY,
-        f,
+        st.small,
     );
     painted_as(empty, paint_as::PAGE_GREY);
 
     let mut rows = Rows {
         pane: st.pane,
         font: st.font,
+        small: st.small,
         bold: st.bold,
         tooltip: st.tooltip,
         page: 0,
@@ -1014,6 +1210,16 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
 unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     let p = st.presets[st.current.min(st.presets.len() - 1)].clone();
     let names: Vec<&str> = st.presets.iter().map(|p| p.name.as_str()).collect();
+
+    r.header(PAGE_GENERAL, "Startup");
+    r.check(
+        "\u{E7E8}",
+        ID_AUTOSTART,
+        "Start with Windows",
+        crate::os::autostart::is_on(),
+        "Opens the app when you sign in. A PC lock only happens while it runs.",
+        "Adds one value to the startup list of your own Windows account.",
+    );
 
     r.header(PAGE_TIMER, "Preset");
     r.combo(
@@ -1181,7 +1387,6 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Pick any combination. Options that need another switch stay dimmed \
          until that switch is on. Overlay and flash still work under Do Not \
          Disturb.",
-        3,
     );
     r.check(
         "\u{EA8F}",
@@ -1244,11 +1449,10 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     r.note(
         "Your priority apps and contacts still get through - Windows keeps \
          applying your own priority list, which this app never touches.",
-        3,
     );
 
     r.header(PAGE_DND, "Muted indicator");
-    r.note("Only used while muting during focus is switched on.", 1);
+    r.note("Only used while muting during focus is switched on.");
     r.sub_check(
         "\u{EA8F}",
         ID_MUTE_TRAY,
@@ -1267,14 +1471,12 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Windows only shows its own muted icon for changes made from the taskbar. \
          These draw the same crossed-out bell instead. The timer icon stays \
          dedicated to progress because it cannot show both legibly.",
-        4,
     );
 
     r.header(PAGE_SOUNDS, "Alert sounds");
     r.note(
         "Plays the Windows Asterisk sound from your scheme. Mute system sounds \
          in Windows if you want silence.",
-        2,
     );
     r.check(
         "\u{E74F}",
@@ -1330,10 +1532,7 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         cfg.display.always_on_top,
         "Needs the compact timer window. Stays visible over other apps.",
     );
-    r.note(
-        "The tray icon always stays visible; these are extra readouts.",
-        2,
-    );
+    r.note("The tray icon always stays visible; these are extra readouts.");
 
     r.header(PAGE_HOTKEYS, "Global hotkeys");
     r.check(
@@ -1360,6 +1559,63 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "For example Ctrl+Alt+B. Leave blank to disable.",
         "A modifier is required.",
     );
+
+    r.header(PAGE_HOTKEYS, "Keyboard shortcuts");
+    r.check(
+        "\u{E765}",
+        ID_KEYS,
+        "Use keyboard shortcuts",
+        cfg.shortcuts.enabled,
+        "Clear any key below to remove just that shortcut.",
+        "Keys that work while the app's menu or one of its windows is open.",
+    );
+    let mut place = None;
+    for (i, key) in shortcuts::ALL.iter().enumerate() {
+        if place != Some(key.place) {
+            place = Some(key.place);
+            let (title, note) = match key.place {
+                Place::Menu => (
+                    "Tray menu",
+                    "One letter or digit, pressed while the menu is open. The presets in \
+                     the Preset menu are numbered 1 to 9.",
+                ),
+                Place::TimerWindow => (
+                    "Timer window",
+                    "Any key, pressed while the timer window is in front.",
+                ),
+                Place::Settings => (
+                    "Settings window",
+                    "Needs Ctrl, Alt or Win, unless it is Esc or a function key. Changes \
+                     here take effect after Save.",
+                ),
+            };
+            r.header(PAGE_HOTKEYS, title);
+            r.note(note);
+        }
+        r.field(
+            key.icon,
+            ID_KEY + i,
+            key.label,
+            (key.get)(&cfg.shortcuts),
+            "",
+            "Leave blank to remove this shortcut.",
+        );
+    }
+
+    r.header(PAGE_LOCK, "Days");
+    for index in 0..7 {
+        r.day(index, cfg.lock.day(index));
+    }
+    for (i, n) in LOCK_NUMBERS.iter().enumerate() {
+        match i {
+            0 => r.header(PAGE_LOCK, "Timing"),
+            FIRST_ADVANCED => r.header(PAGE_LOCK, "Advanced"),
+            _ => {}
+        }
+        let limits = format!("From {} to {}.", n.min, n.max);
+        let value = (n.get)(&cfg.lock).to_string();
+        r.field(n.icon, ID_LOCK_NUMBER + i, n.label, &value, n.desc, &limits);
+    }
 }
 
 /// The text currently in the search box, lowercased and trimmed.
@@ -1387,27 +1643,31 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
 
     let focus = GetFocus();
     let mut cards = Vec::new();
+    let mut fields = Vec::new();
     let mut y = PAD;
     for (i, it) in st.items.iter().enumerate() {
         if !visible[i] {
             hide(it);
             continue;
         }
-        let (next, card) = place(it, y);
+        let (next, card) = place(it, y, &mut fields);
         y = next;
         if let Some(rect) = card {
             cards.push(Card {
                 rect,
                 icon: it.icon,
+                control: it.hwnd,
+                toggles: it.kind == Kind::Check,
             });
         }
     }
     st.cards = cards;
+    st.fields = fields;
     st.content_h = y;
 
     let none = !visible.iter().any(|v| *v);
     if let Ok(h) = GetDlgItem(Some(st.pane), ID_EMPTY as i32) {
-        let _ = SetWindowPos(h, None, 0, PAD, ITEM_W, 20, SWP_NOZORDER);
+        let _ = SetWindowPos(h, None, 2, PAD, ITEM_W, 20, SWP_NOZORDER);
         let _ = ShowWindow(h, if none { SW_SHOW } else { SW_HIDE });
     }
 
@@ -1430,88 +1690,133 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
     if let Ok(h) = GetDlgItem(Some(hwnd), ID_TITLE as i32) {
         let t = wide(heading);
         let _ = SetWindowTextW(h, t.as_pcwstr());
+        let _ = InvalidateRect(Some(h), None, true);
     }
-    let strip = RECT {
-        left: SIDEBAR_W,
-        top: 0,
-        right: CLIENT_W,
-        bottom: PANE_Y,
-    };
-    let _ = InvalidateRect(Some(hwnd), Some(&strip), true);
 
     st.scroll = 0;
     set_scroll_range(st);
-    let _ = InvalidateRect(Some(st.pane), None, true);
+    let _ = RedrawWindow(
+        Some(st.pane),
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+    );
 }
 
 unsafe fn hide(it: &Item) {
-    for h in [it.hwnd, it.caption, it.desc] {
+    for h in [
+        it.hwnd,
+        it.caption,
+        it.desc,
+        it.day_controls[0],
+        it.day_controls[1],
+    ] {
         if !h.is_invalid() {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
 
+/// How tall `h`'s text is when wrapped to `width`, in its own font.
+unsafe fn text_height(h: HWND, width: i32) -> i32 {
+    let mut buf = [0u16; 512];
+    let n = GetWindowTextW(h, &mut buf) as usize;
+    let dc = GetDC(Some(h));
+    let font = HFONT(SendMessageW(h, WM_GETFONT, None, None).0 as *mut _);
+    let old = SelectObject(dc, font.into());
+    let mut rc = rect(0, 0, width, 0);
+    DrawTextW(
+        dc,
+        &mut buf[..n],
+        &mut rc,
+        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    SelectObject(dc, old);
+    ReleaseDC(Some(h), dc);
+    rc.bottom.max(16)
+}
+
 /// Position one row at `y`, returning the top of the next row and the card to
-/// paint behind this one.
-unsafe fn place(it: &Item, y: i32) -> (i32, Option<RECT>) {
+/// paint behind this one. The frames of its text boxes are added to `fields`.
+unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT>) {
     let show = |h: HWND, x: i32, y: i32, w: i32, hh: i32| {
         if !h.is_invalid() {
             let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER);
             let _ = ShowWindow(h, SW_SHOW);
         }
     };
-    let left = it.indent;
-    let width = ITEM_W - it.indent;
-    let inner_x = left + CARD_X + ICON_W;
-    let inner_w = width - CARD_X * 2 - ICON_W;
-    let card = |top: i32, bottom: i32| RECT {
-        left,
-        top,
-        right: left + width,
-        bottom,
+    let mut text_box = |edit: HWND, x: i32, top: i32, w: i32| {
+        let frame = rect(x, top, x + w, top + FIELD_H);
+        show(edit, x + 11, top + (FIELD_H - EDIT_H) / 2, w - 22, EDIT_H);
+        fields.push(Field { rect: frame, edit });
     };
+    let left = it.indent;
+    let right = ITEM_W;
+    let card = |top: i32, bottom: i32| rect(left, top, right, bottom);
 
     match it.kind {
         Kind::Header => {
-            let y = if y > PAD { y + 20 } else { y };
-            show(it.hwnd, 0, y, ITEM_W, 20);
-            (y + 26, None)
-        }
-        Kind::Check => {
-            let mut inner = y + CARD_Y;
-            let row_h = it.ctl_h.max(20);
-            show(it.hwnd, inner_x, inner, inner_w, row_h);
-            inner += row_h;
-            if !it.desc.is_invalid() {
-                show(it.desc, inner_x + 20, inner + 2, inner_w - 20, 16);
-                inner += 18;
-            }
-            let bottom = inner + CARD_Y;
-            (bottom + 6, Some(card(y, bottom)))
-        }
-        Kind::Field => {
-            let mut inner = y + CARD_Y;
-            show(it.caption, inner_x, inner + 4, CAP_W, H);
-            show(
-                it.hwnd,
-                inner_x + CAP_W + 8,
-                inner,
-                inner_w - CAP_W - 8,
-                it.ctl_h,
-            );
-            inner += H;
-            if !it.desc.is_invalid() {
-                show(it.desc, inner_x, inner + 4, inner_w, 16);
-                inner += 20;
-            }
-            let bottom = inner + CARD_Y;
-            (bottom + 6, Some(card(y, bottom)))
+            let y = if y > PAD { y + 22 } else { y };
+            show(it.hwnd, 2, y, ITEM_W, 22);
+            (y + 30, None)
         }
         Kind::Note => {
-            let x = left + CARD_X;
-            show(it.hwnd, x, y + 2, ITEM_W - x - CARD_X, 15 * it.lines);
-            (y + 15 * it.lines + 10, None)
+            let width = ITEM_W - left - 4;
+            let h = text_height(it.hwnd, width);
+            show(it.hwnd, left + 2, y + 2, width, h);
+            (y + h + 14, None)
+        }
+        Kind::Check | Kind::Field => {
+            let control_w = if it.kind == Kind::Check {
+                SWITCH_CTL_W
+            } else {
+                FIELD_W
+            };
+            let text_x = left + TEXT_X;
+            let text_w = right - 16 - control_w - 24 - text_x;
+            let desc_h = if it.desc.is_invalid() {
+                0
+            } else {
+                text_height(it.desc, text_w)
+            };
+            let block = EDIT_H + if desc_h > 0 { desc_h + 2 } else { 0 };
+            let card_h = (block + CARD_Y * 2).max(FIELD_H + 20);
+            let top = y + (card_h - block) / 2;
+            show(it.caption, text_x, top, text_w, EDIT_H);
+            if desc_h > 0 {
+                show(it.desc, text_x, top + EDIT_H + 2, text_w, desc_h);
+            }
+            let control_x = right - 16 - control_w;
+            let control_y = y + (card_h - FIELD_H) / 2;
+            match it.kind {
+                Kind::Check => show(it.hwnd, control_x, control_y, control_w, FIELD_H),
+                _ if it.ctl_h > FIELD_H => show(it.hwnd, control_x, control_y, control_w, it.ctl_h),
+                _ => text_box(it.hwnd, control_x, control_y, control_w),
+            }
+            let bottom = y + card_h;
+            (bottom + GAP, Some(card(y, bottom)))
+        }
+        Kind::Day => {
+            let card_h = FIELD_H + 20;
+            let control_y = y + 10;
+            show(it.hwnd, left + 8, control_y, 48, FIELD_H);
+            show(
+                it.caption,
+                left + 68,
+                y + (card_h - EDIT_H) / 2,
+                120,
+                EDIT_H,
+            );
+            text_box(it.day_controls[0], left + 196, control_y, 122);
+            show(
+                it.day_controls[1],
+                right - 16 - 104,
+                control_y,
+                104,
+                FIELD_H,
+            );
+            let bottom = y + card_h;
+            (bottom + GAP, Some(card(y, bottom)))
         }
     }
 }
@@ -1523,7 +1828,7 @@ unsafe fn set_scroll_range(st: &State) {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
         fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
         nMin: 0,
-        nMax: (st.content_h + PAD - 1).max(0),
+        nMax: (st.content_h + 16 - 1).max(0),
         nPage: rc.bottom as u32,
         nPos: st.scroll,
         ..Default::default()
@@ -1535,7 +1840,7 @@ unsafe fn set_scroll_range(st: &State) {
 unsafe fn scroll_to(st: &mut State, pos: i32) {
     let mut rc = RECT::default();
     let _ = GetClientRect(st.pane, &mut rc);
-    let max = (st.content_h + PAD - rc.bottom).max(0);
+    let max = (st.content_h + 16 - rc.bottom).max(0);
     let pos = pos.clamp(0, max);
     let dy = st.scroll - pos;
     if dy == 0 {
@@ -1555,32 +1860,69 @@ unsafe fn scroll_to(st: &mut State, pos: i32) {
     set_scroll_range(st);
 }
 
-/// Paint the cards behind the rows currently on screen, each with its icon.
-unsafe fn paint_cards(st: &State, hdc: HDC) {
-    let old_pen = SelectObject(hdc, st.card_pen.into());
-    let old_brush = SelectObject(hdc, st.card.into());
-    for c in &st.cards {
-        let _ = RoundRect(
-            hdc,
-            c.rect.left,
-            c.rect.top - st.scroll,
-            c.rect.right,
-            c.rect.bottom - st.scroll,
-            10,
-            10,
-        );
+/// Paint the pane behind its controls: the cards with their icons and the
+/// frames of the text boxes. Drawn off screen and copied in one go, so that
+/// scrolling does not flicker.
+unsafe fn paint_pane(st: &State, hwnd: HWND, hdc: HDC) {
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let (w, h) = (client.right, client.bottom);
+    if w <= 0 || h <= 0 {
+        return;
     }
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
+    let mem = CreateCompatibleDC(Some(hdc));
+    let bitmap = CreateCompatibleBitmap(hdc, w, h);
+    let old_bitmap = SelectObject(mem, bitmap.into());
+    FillRect(mem, &client, st.page_bg);
 
-    let old_font = SelectObject(hdc, st.icons.into());
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+    let on_screen = |r: &RECT| {
+        let r = rect(r.left, r.top - st.scroll, r.right, r.bottom - st.scroll);
+        (r.bottom > 0 && r.top < h).then_some(r)
+    };
+    let old_font = SelectObject(mem, st.icons.into());
+    SetBkMode(mem, TRANSPARENT);
     for c in &st.cards {
-        let top = c.rect.top - st.scroll + CARD_Y;
-        draw_icon(hdc, c.icon, c.rect.left + CARD_X, top, ICON_W - 8, 22);
+        let Some(r) = on_screen(&c.rect) else {
+            continue;
+        };
+        fluent::smooth(
+            mem,
+            r,
+            fluent::BACKGROUND,
+            &[Shape::Rounded {
+                rect: r,
+                radius: 6,
+                fill: fluent::CARD,
+                edge: Some(fluent::CARD_EDGE),
+            }],
+        );
+        let enabled = IsWindowEnabled(c.control).as_bool();
+        SetTextColor(
+            mem,
+            rgb(if enabled {
+                fluent::TEXT
+            } else {
+                fluent::TEXT_DISABLED
+            }),
+        );
+        draw_icon(mem, c.icon, r.left + CARD_X, r.top, 24, r.bottom - r.top);
     }
-    SelectObject(hdc, old_font);
+    SelectObject(mem, old_font);
+
+    let focus = GetFocus();
+    for f in &st.fields {
+        let Some(r) = on_screen(&f.rect) else {
+            continue;
+        };
+        let enabled = IsWindowEnabled(f.edit).as_bool();
+        let shapes = fluent::text_box(r, focus == f.edit, enabled, st.accent);
+        fluent::smooth(mem, r, fluent::CARD, &shapes);
+    }
+
+    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old_bitmap);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(mem);
 }
 
 /// Draw one icon glyph, centred in the box it is given.
@@ -1589,12 +1931,7 @@ unsafe fn draw_icon(hdc: HDC, icon: &str, x: i32, y: i32, w: i32, h: i32) {
         return;
     }
     let mut glyph: Vec<u16> = icon.encode_utf16().collect();
-    let mut rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
+    let mut rc = rect(x, y, x + w, y + h);
     DrawTextW(
         hdc,
         &mut glyph,
@@ -1607,26 +1944,23 @@ unsafe fn draw_icon(hdc: HDC, icon: &str, x: i32, y: i32, w: i32, h: i32) {
 /// page being shown, plain text for the rest.
 unsafe fn paint_nav_item(st: &State, dis: &DRAWITEMSTRUCT) {
     let rc = dis.rcItem;
-    FillRect(dis.hDC, &rc, st.sidebar);
-
+    let mut shapes = Vec::new();
     if dis.itemState.0 & ODS_SELECTED.0 != 0 {
-        let old_pen = SelectObject(dis.hDC, st.nav_selected_pen.into());
-        let old_brush = SelectObject(dis.hDC, st.nav_selected.into());
-        let _ = RoundRect(dis.hDC, rc.left, rc.top + 1, rc.right, rc.bottom - 1, 8, 8);
-        SelectObject(dis.hDC, st.accent_pen.into());
-        SelectObject(dis.hDC, st.accent.into());
-        let _ = RoundRect(
-            dis.hDC,
-            rc.left + 2,
-            rc.top + 8,
-            rc.left + 6,
-            rc.bottom - 8,
-            4,
-            4,
-        );
-        SelectObject(dis.hDC, old_pen);
-        SelectObject(dis.hDC, old_brush);
+        shapes.push(Shape::Rounded {
+            rect: rect(rc.left, rc.top + 2, rc.right, rc.bottom - 2),
+            radius: 4,
+            fill: fluent::SELECTED,
+            edge: None,
+        });
+        let mid = (rc.top + rc.bottom) / 2;
+        shapes.push(Shape::Rounded {
+            rect: rect(rc.left, mid - 8, rc.left + 3, mid + 8),
+            radius: 1,
+            fill: st.accent,
+            edge: None,
+        });
     }
+    fluent::smooth(dis.hDC, rc, fluent::BACKGROUND, &shapes);
 
     let mut text = [0u16; 64];
     let n = SendMessageW(
@@ -1640,7 +1974,7 @@ unsafe fn paint_nav_item(st: &State, dis: &DRAWITEMSTRUCT) {
         return;
     }
     SetBkMode(dis.hDC, TRANSPARENT);
-    SetTextColor(dis.hDC, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+    SetTextColor(dis.hDC, rgb(fluent::TEXT));
 
     let old_font = SelectObject(dis.hDC, st.icons.into());
     draw_icon(
@@ -1649,18 +1983,13 @@ unsafe fn paint_nav_item(st: &State, dis: &DRAWITEMSTRUCT) {
             .get(dis.itemID as usize)
             .copied()
             .unwrap_or_default(),
-        rc.left + 12,
+        rc.left + 14,
         rc.top,
         20,
         rc.bottom - rc.top,
     );
     SelectObject(dis.hDC, st.font.into());
-    let mut text_rc = RECT {
-        left: rc.left + 40,
-        top: rc.top,
-        right: rc.right - 8,
-        bottom: rc.bottom,
-    };
+    let mut text_rc = rect(rc.left + 48, rc.top, rc.right - 8, rc.bottom);
     DrawTextW(
         dis.hDC,
         &mut text[..n as usize],
@@ -1668,6 +1997,200 @@ unsafe fn paint_nav_item(st: &State, dis: &DRAWITEMSTRUCT) {
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
     SelectObject(dis.hDC, old_font);
+}
+
+/// Whether `h` should show where the keyboard focus is. Windows hides focus
+/// rectangles until the keyboard is used.
+unsafe fn shows_focus(h: HWND) -> bool {
+    let state = SendMessageW(h, WM_QUERYUISTATE, None, None).0 as u32;
+    state & UISF_HIDEFOCUS == 0
+}
+
+/// Whether `h` is a checkbox. The style alone is not enough: a drop-down list
+/// and some tooltips carry the same style number.
+unsafe fn is_checkbox(h: HWND) -> bool {
+    let mut class = [0u16; 16];
+    let n = GetClassNameW(h, &mut class) as usize;
+    let style = GetWindowLongW(h, GWL_STYLE) as u32 & BS_TYPEMASK as u32;
+    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("Button")
+        && style == BS_AUTOCHECKBOX as u32
+}
+
+/// Draw a checkbox as a switch, or a footer button as a Windows 11 button.
+/// Anything else is left to Windows.
+unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
+    let cd = &*(lparam.0 as *const NMCUSTOMDRAW);
+    if cd.hdr.code != NM_CUSTOMDRAW {
+        return LRESULT(0);
+    }
+    let h = cd.hdr.hwndFrom;
+    let id = cd.hdr.idFrom;
+    let is_switch = is_checkbox(h);
+    let is_button = [ID_SAVE, ID_CANCEL, ID_SAVE_AS, ID_DEFAULTS].contains(&id);
+    if !is_switch && !is_button {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    if cd.dwDrawStage != CDDS_PREPAINT {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    let rc = cd.rc;
+    let look = Look {
+        enabled: IsWindowEnabled(h).as_bool(),
+        hot: cd.uItemState.0 & CDIS_HOT.0 != 0,
+        pressed: cd.uItemState.0 & CDIS_SELECTED.0 != 0,
+        focus: cd.uItemState.0 & CDIS_FOCUS.0 != 0 && shows_focus(h),
+    };
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(h, &mut buf) as usize;
+    let mut label: Vec<u16> = buf[..n].to_vec();
+    SetBkMode(cd.hdc, TRANSPARENT);
+    let old_font = SelectObject(cd.hdc, st.font.into());
+    if is_switch {
+        let on = SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
+        let x = rc.right - fluent::SWITCH_W - 4;
+        let y = rc.top + (rc.bottom - rc.top - fluent::SWITCH_H) / 2;
+        fluent::smooth(
+            cd.hdc,
+            rc,
+            fluent::CARD,
+            &fluent::switch(x, y, on, look, st.accent),
+        );
+        let day_switch = (ID_LOCK_DAY..ID_LOCK_DAY + 7).contains(&id);
+        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id);
+        if !day_switch {
+            if !strict {
+                label = if on { "On" } else { "Off" }.encode_utf16().collect();
+            }
+            SetTextColor(
+                cd.hdc,
+                rgb(if look.enabled {
+                    fluent::TEXT
+                } else {
+                    fluent::TEXT_DISABLED
+                }),
+            );
+            let mut text_rc = rect(rc.left, rc.top, x - 12, rc.bottom);
+            DrawTextW(
+                cd.hdc,
+                &mut label,
+                &mut text_rc,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+    } else {
+        let primary = id == ID_SAVE;
+        fluent::smooth(
+            cd.hdc,
+            rc,
+            fluent::BACKGROUND,
+            &fluent::button(rc, primary, look, st.accent),
+        );
+        let colour = match (primary, look.enabled) {
+            (true, true) => 0xFFFFFF,
+            (false, true) => fluent::TEXT,
+            (_, false) => fluent::TEXT_DISABLED,
+        };
+        SetTextColor(cd.hdc, rgb(colour));
+        let mut text_rc = rc;
+        DrawTextW(
+            cd.hdc,
+            &mut label,
+            &mut text_rc,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+    SelectObject(cd.hdc, old_font);
+    LRESULT(CDRF_SKIPDEFAULT as isize)
+}
+
+/// Repaint the frame of the text box `edit`, whose focus changed.
+unsafe fn repaint_field(st: &State, edit: HWND) {
+    if let Some(f) = st.fields.iter().find(|f| f.edit == edit) {
+        let r = rect(
+            f.rect.left,
+            f.rect.top - st.scroll,
+            f.rect.right,
+            f.rect.bottom - st.scroll,
+        );
+        let _ = InvalidateRect(Some(st.pane), Some(&r), false);
+    }
+}
+
+/// The settings window's own keyboard shortcuts, as set on its Hotkeys page.
+/// They work wherever the focus is inside the window, as last saved. Returns
+/// whether `msg` was one of them, in which case it must not be passed on.
+///
+/// Esc closing the window normally comes from Windows' dialog keys. Here it is
+/// swallowed unless Esc is the key set for closing, so that changing or
+/// removing that shortcut really does take Esc away.
+///
+/// A control that asks for the key itself, such as an open dropdown closing
+/// its list on Esc, gets it instead.
+pub fn shortcut(hwnd: HWND, msg: &MSG, keys: &Shortcuts) -> bool {
+    unsafe {
+        if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+            return false;
+        }
+        if msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool() {
+            return false;
+        }
+        let wants = SendMessageW(
+            msg.hwnd,
+            WM_GETDLGCODE,
+            Some(WPARAM(msg.wParam.0)),
+            Some(LPARAM(msg as *const MSG as isize)),
+        );
+        if wants.0 as u32 & DLGC_WANTMESSAGE != 0 {
+            return false;
+        }
+        let vk = msg.wParam.0 as u32;
+        let set = &keys.settings;
+        let is = |value: &String| shortcuts::pressed(keys, value, vk);
+        if is(&set.search) {
+            if let Ok(search) = GetDlgItem(Some(hwnd), ID_SEARCH as i32) {
+                let _ = SetFocus(Some(search));
+                SendMessageW(search, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        } else if is(&set.save) {
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(ID_SAVE)), None);
+        } else if is(&set.close) {
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(ID_CANCEL)), None);
+        } else if is(&set.next_page) {
+            turn_page(hwnd, 1);
+        } else if is(&set.previous_page) {
+            turn_page(hwnd, -1);
+        } else {
+            return msg.message == WM_KEYDOWN && vk == u32::from(VK_ESCAPE.0);
+        }
+        true
+    }
+}
+
+/// `" (key)"` for a tooltip or the search box, or nothing when the shortcut
+/// is off or removed.
+fn key_hint(keys: &Shortcuts, value: &str) -> String {
+    match (keys.enabled, value.trim()) {
+        (true, key) if !key.is_empty() => format!(" ({key})"),
+        _ => String::new(),
+    }
+}
+
+/// Show the page `step` places after the current one, wrapping around, and
+/// leave any search.
+unsafe fn turn_page(hwnd: HWND, step: i32) {
+    if !query(hwnd).is_empty() {
+        if let Ok(search) = GetDlgItem(Some(hwnd), ID_SEARCH as i32) {
+            let _ = SetWindowTextW(search, PCWSTR::null());
+        }
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+    if ptr.is_null() {
+        return;
+    }
+    let st = &mut *ptr;
+    let pages = PAGES.len() as i32;
+    st.page = (st.page as i32 + step).rem_euclid(pages) as usize;
+    relayout(hwnd, st);
 }
 
 /// Update the live status line. Called from the app on every tick.
@@ -1742,6 +2265,17 @@ unsafe fn sync_dependencies(pane: HWND) {
     let hotkeys = checked(pane, ID_HOTKEYS);
     set_enabled(ID_HK_TOGGLE, hotkeys);
     set_enabled(ID_HK_SKIP, hotkeys);
+
+    let keys = checked(pane, ID_KEYS);
+    for i in 0..shortcuts::ALL.len() {
+        set_enabled(ID_KEY + i, keys);
+    }
+    let _ = RedrawWindow(
+        Some(pane),
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+    );
 }
 
 unsafe fn checked(parent: HWND, id: usize) -> bool {
@@ -1806,13 +2340,47 @@ unsafe fn read_preset(pane: HWND, base: &Preset) -> Result<Preset, &'static str>
     })
 }
 
-unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, &'static str> {
+/// Read the Lock page, or say what is wrong with it.
+unsafe fn read_lock(pane: HWND, lock: &mut LockSettings) -> Result<(), String> {
+    for (index, name) in DAY_NAMES.iter().enumerate() {
+        let time = parse_time(&text_of(pane, ID_LOCK_TIME + index))
+            .ok_or_else(|| format!("{name}'s lock needs a time such as 5:45 PM or 17:45."))?;
+        *lock.day_mut(index) = DayLock {
+            enabled: checked(pane, ID_LOCK_DAY + index),
+            time,
+            strict: checked(pane, ID_LOCK_STRICT + index),
+        };
+    }
+    for (i, n) in LOCK_NUMBERS.iter().enumerate() {
+        let value = text_of(pane, ID_LOCK_NUMBER + i)
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v| (n.min..=n.max).contains(v))
+            .ok_or_else(|| {
+                let (label, min, max) = (n.label, n.min, n.max);
+                format!("\"{label}\" needs a whole number from {min} to {max}.")
+            })?;
+        (n.set)(lock, value);
+    }
+    let max = lock.max_warn_before_lock();
+    if lock.warn_before_lock_minutes > max {
+        return Err(format!(
+            "\"Warn before lock (min)\" cannot be longer than the cutoff, so at most {max}."
+        ));
+    }
+    Ok(())
+}
+
+unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
     let pane = st.pane;
     let app = &mut *st.app;
     let mut cfg = app.config().clone();
 
     let idx = st.current.min(st.presets.len().saturating_sub(1));
-    let edited = read_preset(pane, &st.presets[idx])?;
+    read_lock(pane, &mut cfg.lock)?;
+    let edited = read_preset(pane, &st.presets[idx])
+        .map_err(|field| format!("\"{field}\" needs a number greater than zero."))?;
     if save_as_new && !st.presets.iter().any(|p| p.name == edited.name) {
         st.presets.push(edited.clone());
     } else {
@@ -1861,6 +2429,16 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, &'static 
     cfg.hotkeys.enabled = checked(pane, ID_HOTKEYS);
     cfg.hotkeys.toggle = text_of(pane, ID_HK_TOGGLE).trim().to_string();
     cfg.hotkeys.skip = text_of(pane, ID_HK_SKIP).trim().to_string();
+
+    cfg.shortcuts.enabled = checked(pane, ID_KEYS);
+    for (i, key) in shortcuts::ALL.iter().enumerate() {
+        let mut value = text_of(pane, ID_KEY + i).trim().to_string();
+        if key.place == Place::Menu {
+            value = value.to_uppercase();
+        }
+        *(key.slot)(&mut cfg.shortcuts) = value;
+    }
+    shortcuts::validate(&cfg.shortcuts)?;
 
     Ok(cfg)
 }
@@ -1933,8 +2511,27 @@ unsafe fn restore_defaults(st: &mut State) {
         (ID_ALERT_FLASH, d.alerts.flash),
         (ID_REQUIRE_DISMISS, d.alerts.require_dismiss),
         (ID_HOTKEYS, d.hotkeys.enabled),
+        (ID_AUTOSTART, false),
     ] {
         set_checked(pane, id, v);
+    }
+    let set_text = |id: usize, text: &str| {
+        if let Ok(h) = GetDlgItem(Some(pane), id as i32) {
+            let _ = SetWindowTextW(h, wide(text).as_pcwstr());
+        }
+    };
+    for index in 0..7 {
+        let lock = d.lock.day(index);
+        set_checked(pane, ID_LOCK_DAY + index, lock.enabled);
+        set_checked(pane, ID_LOCK_STRICT + index, lock.strict);
+        set_text(ID_LOCK_TIME + index, &format_time(lock.time));
+    }
+    for (i, n) in LOCK_NUMBERS.iter().enumerate() {
+        set_text(ID_LOCK_NUMBER + i, &(n.get)(&d.lock).to_string());
+    }
+    set_checked(pane, ID_KEYS, d.shortcuts.enabled);
+    for (i, key) in shortcuts::ALL.iter().enumerate() {
+        set_text(ID_KEY + i, (key.get)(&d.shortcuts));
     }
     if let Ok(h) = GetDlgItem(Some(pane), ID_WAKE as i32) {
         let sel = match d.behavior.wake_policy {
@@ -1963,32 +2560,89 @@ unsafe fn restore_defaults(st: &mut State) {
     }
 }
 
-/// Give a static control the surface it was built for, so labels do not sit in
-/// a grey box of their own on a white card.
+/// Give a static control or a text box the colours of the surface it sits on.
+/// Text belonging to a disabled control is greyed with it.
 unsafe fn paint_static(st: &State, in_pane: bool, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let child = HWND(lparam.0 as *mut _);
     let how = GetWindowLongPtrW(child, GWLP_USERDATA);
     let hdc = HDC(wparam.0 as *mut _);
-    let grey = matches!(
-        how,
-        paint_as::CARD_GREY | paint_as::PAGE_GREY | paint_as::WINDOW_GREY
-    );
-    SetTextColor(
-        hdc,
-        COLORREF(GetSysColor(if grey {
-            COLOR_GRAYTEXT
-        } else {
-            COLOR_WINDOWTEXT
-        })),
-    );
-    SetBkMode(hdc, TRANSPARENT);
+    let enabled = IsWindowEnabled(child).as_bool() && linked_enabled(child);
+    let colour = match how {
+        _ if !enabled => fluent::TEXT_DISABLED,
+        paint_as::CARD_GREY | paint_as::PAGE_GREY | paint_as::WINDOW_GREY => fluent::TEXT_SECONDARY,
+        _ => fluent::TEXT,
+    };
+    SetTextColor(hdc, rgb(colour));
     let brush = match how {
-        paint_as::PAGE | paint_as::PAGE_GREY => st.page_bg,
-        paint_as::CARD | paint_as::CARD_GREY if in_pane => st.card,
-        _ if in_pane => st.page_bg,
-        _ => GetSysColorBrush(COLOR_WINDOW),
+        paint_as::FIELD if enabled => {
+            SetBkColor(hdc, rgb(fluent::FIELD));
+            st.field
+        }
+        paint_as::FIELD => {
+            SetBkColor(hdc, rgb(fluent::CARD));
+            st.card
+        }
+        paint_as::CARD | paint_as::CARD_GREY if in_pane => {
+            SetBkMode(hdc, TRANSPARENT);
+            st.card
+        }
+        _ => {
+            SetBkMode(hdc, TRANSPARENT);
+            st.page_bg
+        }
     };
     LRESULT(brush.0 as isize)
+}
+
+/// Whether the control a caption or description belongs to is enabled. Any
+/// other control counts as enabled.
+unsafe fn linked_enabled(child: HWND) -> bool {
+    let id = GetDlgCtrlID(child) as usize;
+    let owner = match id {
+        DESC_ID.. => id - DESC_ID,
+        CAPTION_ID.. => id - CAPTION_ID,
+        _ => return true,
+    };
+    let Ok(parent) = GetParent(child) else {
+        return true;
+    };
+    match GetDlgItem(Some(parent), owner as i32) {
+        Ok(h) => IsWindowEnabled(h).as_bool(),
+        Err(_) => true,
+    }
+}
+
+/// Toggle the switch of the card under a click, the way a Windows 11 settings
+/// card does, or focus the text box whose frame was clicked.
+unsafe fn click_pane(st: &State, x: i32, y: i32) {
+    let point = POINT {
+        x,
+        y: y + st.scroll,
+    };
+    if let Some(f) = st
+        .fields
+        .iter()
+        .find(|f| PtInRect(&f.rect, point).as_bool())
+    {
+        let _ = SetFocus(Some(f.edit));
+        return;
+    }
+    let Some(card) = st.cards.iter().find(|c| PtInRect(&c.rect, point).as_bool()) else {
+        return;
+    };
+    if !card.toggles || !IsWindowEnabled(card.control).as_bool() {
+        return;
+    }
+    let _ = SetFocus(Some(card.control));
+    let id = GetDlgCtrlID(card.control) as usize;
+    let pane = st.pane;
+    set_checked(pane, id, !checked(pane, id));
+    SendMessageW(
+        pane,
+        WM_COMMAND,
+        Some(WPARAM(id | ((BN_CLICKED as usize) << 16))),
+        Some(LPARAM(card.control.0 as isize)),
+    );
 }
 
 unsafe extern "system" fn pane_wndproc(
@@ -2005,25 +2659,31 @@ unsafe extern "system" fn pane_wndproc(
 
     match msg {
         WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                repaint_field(st, HWND(lparam.0 as *mut _));
+            }
             if let Ok(parent) = GetParent(hwnd) {
                 SendMessageW(parent, WM_COMMAND, Some(wparam), Some(lparam));
             }
             LRESULT(0)
         }
-        WM_ERASEBKGND => {
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            FillRect(HDC(wparam.0 as *mut _), &rc, st.page_bg);
-            LRESULT(1)
-        }
+        WM_NOTIFY => custom_draw(st, lparam),
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint_cards(st, hdc);
+            paint_pane(st, hwnd, hdc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => paint_static(st, true, wparam, lparam),
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            click_pane(st, x, y);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => paint_static(st, true, wparam, lparam),
         WM_VSCROLL => {
             let mut si = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -2053,6 +2713,37 @@ unsafe extern "system" fn pane_wndproc(
     }
 }
 
+/// Paint the window around the pane: the background, the search box and the
+/// line above the footer.
+unsafe fn paint_window(st: &State, hdc: HDC) {
+    FillRect(hdc, &rect(0, 0, CLIENT_W, CLIENT_H), st.page_bg);
+    fluent::smooth(
+        hdc,
+        rect(0, FOOTER_Y, CLIENT_W, FOOTER_Y + 1),
+        fluent::CARD_EDGE,
+        &[],
+    );
+    let focused = GetDlgCtrlID(GetFocus()) as usize == ID_SEARCH;
+    fluent::smooth(
+        hdc,
+        SEARCH_BOX,
+        fluent::BACKGROUND,
+        &fluent::text_box(SEARCH_BOX, focused, true, st.accent),
+    );
+    let old_font = SelectObject(hdc, st.icons.into());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, rgb(fluent::TEXT_SECONDARY));
+    draw_icon(
+        hdc,
+        "\u{E721}",
+        SEARCH_BOX.right - 32,
+        SEARCH_BOX.top,
+        24,
+        SEARCH_BOX.bottom - SEARCH_BOX.top,
+    );
+    SelectObject(hdc, old_font);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
     if ptr.is_null() {
@@ -2060,47 +2751,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let st = &*ptr;
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            FillRect(
-                hdc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: SIDEBAR_W,
-                    bottom: FOOTER_Y,
-                },
-                st.sidebar,
-            );
-            FillRect(
-                hdc,
-                &RECT {
-                    left: SIDEBAR_W,
-                    top: 0,
-                    right: CLIENT_W,
-                    bottom: FOOTER_Y,
-                },
-                st.page_bg,
-            );
-            let old_font = SelectObject(hdc, st.icons.into());
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-            let icon = if query(hwnd).is_empty() {
-                PAGE_ICONS[st.page]
-            } else {
-                "\u{E721}"
-            };
-            draw_icon(hdc, icon, CONTENT_X, PAD, 28, 28);
-            SelectObject(hdc, old_font);
+            paint_window(&*ptr, hdc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => paint_static(&*ptr, false, wparam, lparam),
+        WM_NOTIFY => custom_draw(&*ptr, lparam),
+        WM_LBUTTONDOWN => {
+            let point = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if PtInRect(&SEARCH_BOX, point).as_bool() {
+                if let Ok(h) = GetDlgItem(Some(hwnd), ID_SEARCH as i32) {
+                    let _ = SetFocus(Some(h));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => paint_static(&*ptr, false, wparam, lparam),
         WM_CTLCOLORLISTBOX => {
             SetBkMode(HDC(wparam.0 as *mut _), TRANSPARENT);
-            LRESULT((*ptr).sidebar.0 as isize)
+            LRESULT((*ptr).page_bg.0 as isize)
         }
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
@@ -2115,6 +2790,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let st = &mut *ptr;
             match (id, code) {
                 (ID_SEARCH, EN_CHANGE) => relayout(hwnd, st),
+                (ID_SEARCH, EN_SETFOCUS | EN_KILLFOCUS) => {
+                    let _ = InvalidateRect(Some(hwnd), Some(&SEARCH_BOX), false);
+                }
                 (ID_NAV, LBN_SELCHANGE) => {
                     let sel = SendMessageW(
                         GetDlgItem(Some(hwnd), ID_NAV as i32).unwrap_or_default(),
@@ -2136,26 +2814,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.current = combo_index(st.pane, ID_PRESET);
                     show_preset(st);
                 }
-                (ID_DEFAULTS, _) => {
+                (ID_DEFAULTS, BN_CLICKED) => {
                     restore_defaults(st);
                     sync_dependencies(st.pane);
                 }
                 (
                     ID_SEQUENCE | ID_NOTIFY | ID_ALERT_OVERLAY | ID_ALERT_FLASH | ID_DND | ID_MUTE
-                    | ID_MINI | ID_HOTKEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
+                    | ID_MINI | ID_HOTKEYS | ID_KEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
                     BN_CLICKED,
                 ) => sync_dependencies(st.pane),
-                (ID_SAVE, _) | (ID_SAVE_AS, _) => match collect(st, id == ID_SAVE_AS) {
+                (ID_SAVE | ID_SAVE_AS, BN_CLICKED) => match collect(st, id == ID_SAVE_AS) {
                     Ok(cfg) => {
+                        let autostart = crate::os::autostart::set(checked(st.pane, ID_AUTOSTART));
                         (*st.app).apply_config(cfg);
+                        if let Err(why) = autostart {
+                            let msg = wide(&format!(
+                                "Start with Windows: {why}\n\nEverything else has been saved."
+                            ));
+                            let cap = wide(crate::APP_NAME);
+                            MessageBoxW(
+                                Some(hwnd),
+                                msg.as_pcwstr(),
+                                cap.as_pcwstr(),
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
                         let _ = DestroyWindow(hwnd);
                     }
-                    Err(field) => {
-                        let msg = wide(&format!(
-                            "\"{field}\" needs a number greater than zero.\n\n\
-                             Nothing has been saved."
-                        ));
-                        let cap = wide("Check that value");
+                    Err(problem) => {
+                        let msg = wide(&format!("{problem}\n\nNothing has been saved."));
+                        let cap = wide(crate::APP_NAME);
                         MessageBoxW(
                             Some(hwnd),
                             msg.as_pcwstr(),
@@ -2164,7 +2852,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         );
                     }
                 },
-                (ID_CANCEL, _) => {
+                (ID_CANCEL, BN_CLICKED) => {
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -2178,18 +2866,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let st = Box::from_raw(ptr);
             TIP_TEXT.with(|c| c.borrow_mut().clear());
-            let _ = DeleteObject(st.font.into());
-            let _ = DeleteObject(st.bold.into());
-            let _ = DeleteObject(st.title.into());
-            let _ = DeleteObject(st.icons.into());
-            let _ = DeleteObject(st.sidebar.into());
-            let _ = DeleteObject(st.page_bg.into());
-            let _ = DeleteObject(st.card.into());
-            let _ = DeleteObject(st.card_pen.into());
-            let _ = DeleteObject(st.nav_selected.into());
-            let _ = DeleteObject(st.nav_selected_pen.into());
-            let _ = DeleteObject(st.accent.into());
-            let _ = DeleteObject(st.accent_pen.into());
+            for font in [st.font, st.small, st.bold, st.title, st.icons] {
+                let _ = DeleteObject(font.into());
+            }
+            for brush in [st.page_bg, st.card, st.field] {
+                let _ = DeleteObject(brush.into());
+            }
             (*st.app).on_settings_closed();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)

@@ -1,4 +1,5 @@
-//! Global hotkeys.
+//! Global hotkeys, and the key grammar they share with the shortcuts inside
+//! the app's own windows.
 //!
 //! Parsing lives apart from registration so the accelerator grammar can be
 //! unit-tested without a window handle.
@@ -18,6 +19,13 @@ pub struct Accelerator {
 /// not understand, so a typo in the config disables one hotkey rather than
 /// breaking startup.
 pub fn parse(s: &str) -> Option<Accelerator> {
+    parse_any(s).filter(|a| a.modifiers != 0)
+}
+
+/// Like [`parse`], but a key on its own, such as `Space` or `Esc`, is allowed.
+/// For keys that work only inside the app's own windows, where a plain key
+/// takes nothing away from other programs.
+pub fn parse_any(s: &str) -> Option<Accelerator> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -43,10 +51,6 @@ pub fn parse(s: &str) -> Option<Accelerator> {
         }
     }
     let vk = key?;
-
-    if modifiers == 0 {
-        return None;
-    }
     Some(Accelerator { modifiers, vk })
 }
 

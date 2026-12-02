@@ -7,7 +7,59 @@
 //! It is read-only: running `--explain` changes nothing.
 
 use crate::config;
+use crate::os::autostart;
 use crate::os::dnd::{cloudstore, profile, wnf};
+use crate::os::localtime::{format_time, DAY_NAMES};
+
+/// What PC locks do, with the schedule actually set.
+fn scheduled_lock(cfg: &config::Config) -> String {
+    let mut s = String::from("PC LOCK\n");
+    let days: Vec<String> = (0..7)
+        .filter(|&i| cfg.lock.day(i).enabled)
+        .map(|i| {
+            let day = cfg.lock.day(i);
+            let strict = if day.strict { ", strict" } else { "" };
+            format!("{} {}{strict}", DAY_NAMES[i], format_time(day.time))
+        })
+        .collect();
+    if days.is_empty() {
+        s.push_str("  Off on every day.\n");
+    } else {
+        s.push_str(&format!("  On: {}.\n", days.join("; ")));
+    }
+    s.push_str(&format!(
+        "  On days you switch on, it locks the PC at the set time by calling\n  \
+         LockWorkStation, the same as Win+L. Unlocking within the locked period\n  \
+         (now {} minutes) locks it again. A lock whose cutoff has passed keeps\n  \
+         the settings it had, whatever this report shows.\n  \
+         To know whether the PC is locked it asks Windows to report locks,\n  \
+         unlocks and connections of your own session\n  \
+         (WTSRegisterSessionNotification), and reads that state at startup and\n  \
+         after sleep (WTSQuerySessionInformation). It does this even when every\n  \
+         day is off.\n  \
+         On a strict day, between the cutoff and the end of the locked period,\n  \
+         the program's own Exit and --quit are refused. Signing out, shutting\n  \
+         down, Task Manager and your password always work.\n\n",
+        cfg.lock.locked_minutes
+    ));
+    s
+}
+
+/// The optional `Run` value, and whether it is there now.
+fn startup() -> String {
+    let now = match autostart::current() {
+        Some(command) => format!("ON, set to {command}"),
+        None => "OFF, no value is present".into(),
+    };
+    format!(
+        "START WITH WINDOWS: currently {now}\n  \
+         Only while this setting is on, one value is kept in\n  \
+         HKCU\\{}\n  \
+         named \"{}\". Switching it off removes the value.\n\n",
+        autostart::RUN_KEY,
+        autostart::VALUE
+    )
+}
 
 pub fn report() -> String {
     let mut s = String::new();
@@ -35,6 +87,10 @@ pub fn report() -> String {
             ));
             s.push_str(&format!(
                 "  {}\\session.toml    the interval in progress\n",
+                d.display()
+            ));
+            s.push_str(&format!(
+                "  {}\\lock.toml       the state of PC locks\n",
                 d.display()
             ));
             s.push_str(&format!(
@@ -145,12 +201,17 @@ pub fn report() -> String {
         s.push_str("  Both are off, so no state is read at all for this.\n\n");
     }
 
+    s.push_str(&scheduled_lock(&cfg));
+    s.push_str(&startup());
+
     s.push_str(
         "WHAT IT NEVER DOES\n  \
          - No network access of any kind. No telemetry, opt-in or otherwise.\n  \
          - No elevation; the manifest requests asInvoker.\n  \
-         - No installation, no services created, no scheduled tasks, no autostart\n    \
-           entries, no changes outside HKCU and your own %APPDATA%.\n  \
+         - No installation, no services created, no scheduled tasks, no changes\n    \
+           outside HKCU and your own %APPDATA%, and no autostart entry unless you\n    \
+           switch on Start with Windows.\n  \
+         - Never blocks signing out, shutting down, restarting or Task Manager.\n  \
          - Does not read, modify or transmit your notification content, nor your\n    \
            Windows priority-app or priority-contact list.\n  \
          - No code injection, no hooking, no driver, no child processes.\n\n",
@@ -167,7 +228,7 @@ pub fn report() -> String {
 
     s.push_str(
         "SOURCE\n  \
-         Every action above is in src/os/dnd/ and documented there.\n  \
+         Every action above is in src/os/ and documented there.\n  \
          Build it yourself with: cargo build --release\n",
     );
 

@@ -6,26 +6,44 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::cli::Command;
 use crate::config::Config;
+use crate::lock::settings::Day;
+use crate::lock::{Action, Card, Status};
 use crate::orchestrator::{Orchestrator, UiEvent};
 use crate::os::dnd::worker::DndWorker;
+use crate::os::localtime::format_when;
 use crate::os::sound;
 use crate::session;
 use crate::timer::{Phase, Timer};
 use crate::ui::hotkeys::{self, Hotkeys};
 use crate::ui::icon::{self, OwnedIcon, Visual};
+use crate::ui::lock_card::{self, Content, WM_LOCK_CARD};
+use crate::ui::shortcuts;
 use crate::ui::tray::Tray;
 use crate::ui::wide;
 
-pub const CLASS_MAIN: &str = "TaskbarFocusMainWindow";
-pub const MUTEX_NAME: &str = "Local\\TaskbarFocusSingleInstance";
+/// A debug build uses its own names, so it can neither command an installed
+/// copy nor be mistaken for it.
+pub const CLASS_MAIN: &str = if cfg!(debug_assertions) {
+    "TaskbarFocusDevMainWindow"
+} else {
+    "TaskbarFocusMainWindow"
+};
+pub const MUTEX_NAME: &str = if cfg!(debug_assertions) {
+    "Local\\TaskbarFocusDevSingleInstance"
+} else {
+    "Local\\TaskbarFocusSingleInstance"
+};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_DND_REPORT: u32 = WM_APP + 2;
+/// A command forwarded by another instance is waiting in `App::forwarded`.
+const WM_FORWARDED: u32 = WM_APP + 5;
 
 /// Notification-area icon ids. The muted mark is a second icon rather than
 /// part of the first so it can sit beside the clock on its own, which is where
@@ -52,7 +70,19 @@ const ID_SETTINGS: usize = 1006;
 const ID_EXIT: usize = 1007;
 const ID_HIDE_MINI: usize = 1008;
 const ID_RESET_MINI: usize = 1009;
+const ID_LOCK_POSTPONE: usize = 1010;
+const ID_LOCK_SKIP: usize = 1011;
+const ID_LOCK_SKIP_LATE: usize = 1012;
+const ID_LOCK_END: usize = 1013;
+/// The menu's first line, which names the app and its state. It is not
+/// disabled, because Windows would then grey out the app icon beside it, and
+/// choosing it does nothing.
+const ID_HEADING: usize = 1014;
 const ID_PRESET_BASE: usize = 2000;
+
+/// How long a due lock waits for a menu or dialog to close before it happens
+/// anyway, in ms.
+const LOCK_PATIENCE: u64 = 2_000;
 
 /// The application icon, as embedded in the executable by `build.rs`.
 ///
@@ -112,10 +142,42 @@ pub struct App {
     /// Bumped each time an alert is shown or dropped, so a delayed close
     /// message from a destroyed HWND cannot resume a replacement card.
     alert_generation: u32,
-    /// True while the strict-focus confirmation card is up. Commands, the
-    /// tray menu, settings, and the compact window must not change the
-    /// session until the user answers.
-    confirming: bool,
+    /// The lock the open tray menu offers to postpone or skip.
+    menu_lock_day: Option<Day>,
+    /// The tray menu is open. The compact timer then stops putting itself back
+    /// on top every tick, which would otherwise cover part of the menu when
+    /// the menu opens over it.
+    menu_open: bool,
+    /// While the tray menu is open: each menu, a key, and the position of the
+    /// line that key chooses in that menu.
+    menu_keys: Vec<(isize, char, u32)>,
+    /// Commands from other instances, so that their sender is never kept waiting.
+    forwarded: std::collections::VecDeque<Command>,
+    /// When a lock became due, until it is carried out.
+    lock_due: Option<u64>,
+    /// The PC lock card on screen, and what it stands for.
+    lock_card: Option<(HWND, LockCard)>,
+    /// Messages about PC locks not yet dismissed, oldest first.
+    notices: std::collections::VecDeque<(String, String)>,
+}
+
+/// What the PC lock card on screen stands for.
+#[derive(Clone, PartialEq)]
+enum LockCard {
+    Lock(Card),
+    Notice(String, String),
+}
+
+impl LockCard {
+    /// Whether `other` only needs new text in the same window.
+    fn same_window(&self, other: &LockCard) -> bool {
+        match (self, other) {
+            (LockCard::Lock(a), LockCard::Lock(b)) => {
+                a.kind == b.kind && a.day == b.day && a.actions == b.actions
+            }
+            (a, b) => a == b,
+        }
+    }
 }
 
 /// Entry point for the UI. Blocks until the user exits.
@@ -124,6 +186,7 @@ pub struct App {
 /// [`crate::config::is_first_run`].
 pub fn run(
     config: Config,
+    config_lost: bool,
     timer: Timer,
     initial: Command,
     first_run: bool,
@@ -179,10 +242,15 @@ pub fn run(
 
         let taskbar_created_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_pcwstr());
 
+        let registered = crate::os::lock::register(hwnd);
+        if !registered {
+            crate::audit::log("lock: Windows does not report locks yet; trying again");
+        }
+
         let mut app = Box::new(App {
             hwnd,
             mini_hwnd: None,
-            orch: Orchestrator::new(config, timer, dnd),
+            orch: Orchestrator::new(config, config_lost, timer, dnd),
             tray: Tray::new(hwnd, TRAY_ID, WM_TRAY),
             current_icon: None,
             last_visual: None,
@@ -196,9 +264,16 @@ pub fn run(
             flash_hwnds: Vec::new(),
             alert_paused_timer: false,
             alert_generation: 0,
-            confirming: false,
+            menu_lock_day: None,
+            menu_open: false,
+            menu_keys: Vec::new(),
+            forwarded: Default::default(),
+            lock_due: None,
+            lock_card: None,
+            notices: Default::default(),
         });
 
+        app.orch.set_lock_reports(registered);
         app.register_hotkeys();
         let ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -228,13 +303,17 @@ pub fn run(
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let settings = (*ptr).settings_hwnd;
-            if let Some(s) = settings {
-                if IsDialogMessageW(s, &msg).as_bool() {
-                    continue;
-                }
+            let handled = settings.is_some_and(|s| {
+                let keys = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    .then(|| (*ptr).orch.config.shortcuts.clone());
+                keys.is_some_and(|k| crate::ui::settings::shortcut(s, &msg, &k))
+                    || IsDialogMessageW(s, &msg).as_bool()
+            });
+            if !handled {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            (*ptr).perform_due_lock();
         }
 
         drop(Box::from_raw(ptr));
@@ -363,7 +442,8 @@ impl App {
             crate::ui::settings::refresh_status(s);
         }
         if let Some(m) = self.mini_hwnd {
-            crate::ui::mini::refresh(m, self.orch.config.display.always_on_top);
+            let topmost = self.orch.config.display.always_on_top && !self.menu_open;
+            crate::ui::mini::refresh(m, topmost);
         }
     }
 
@@ -406,13 +486,293 @@ impl App {
                 UiEvent::Warn(message) => {
                     notification_sent |= self.tray.notify(crate::APP_NAME, &message);
                 }
+                UiEvent::Notice { title, body } => {
+                    let notice = (title, body);
+                    if !self.notices.contains(&notice) {
+                        self.notices.push_back(notice);
+                    }
+                }
+                UiEvent::CloseAlert => self.drop_alert(),
+                UiEvent::LockDue => self.lock_is_due(),
             }
         }
         for (title, body, event) in visual_alerts {
             self.show_alert(&title, &body, event);
         }
+        self.sync_lock_card();
         self.refresh();
         self.orch.ui_events_applied(notification_sent);
+    }
+
+    /// Clear anything modal out of the way of a lock, which then happens from
+    /// the main loop.
+    fn lock_is_due(&mut self) {
+        self.lock_due = Some(unsafe { GetTickCount64() });
+        crate::ui::confirm::cancel();
+        unsafe {
+            let _ = EndMenu();
+            if let Some(settings) = self.settings_hwnd {
+                if let Ok(popup) = GetWindow(settings, GW_ENABLEDPOPUP) {
+                    if popup != settings {
+                        let _ = PostMessageW(Some(popup), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                let _ = PostMessageW(Some(settings), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(mini) = self.mini_hwnd {
+                let _ = PostMessageW(Some(mini), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn perform_due_lock(&mut self) {
+        if self.lock_due.take().is_none() {
+            return;
+        }
+        let events = self.orch.perform_lock();
+        self.apply_events(events);
+    }
+
+    /// Lock from inside a nested loop that did not close when asked to.
+    fn perform_overdue_lock(&mut self) {
+        let now = unsafe { GetTickCount64() };
+        if self.lock_due.is_some_and(|t| now - t >= LOCK_PATIENCE) {
+            self.perform_due_lock();
+        }
+    }
+
+    /// Show, update or close the PC lock card. A countdown comes before
+    /// a message, and a message before any other card.
+    fn sync_lock_card(&mut self) {
+        let card = self.orch.lock_card();
+        let notice = self.notices.front().cloned();
+        let wanted = match (card, notice) {
+            (Some(c), _) if c.seconds.is_some() => Some(LockCard::Lock(c)),
+            (_, Some((title, body))) => Some(LockCard::Notice(title, body)),
+            (Some(c), None) => Some(LockCard::Lock(c)),
+            (None, None) => None,
+        };
+        let now = crate::os::lock::moment().wall;
+        let content = wanted.as_ref().map(|w| match w {
+            LockCard::Lock(card) => Content::of(card, now),
+            LockCard::Notice(title, body) => Content::notice(title, body),
+        });
+        match (self.lock_card.take(), wanted, content) {
+            (Some((hwnd, shown)), Some(wanted), Some(content)) if shown.same_window(&wanted) => {
+                lock_card::update(hwnd, content);
+                self.lock_card = Some((hwnd, wanted));
+            }
+            (old, wanted, content) => {
+                if let Some((hwnd, _)) = old {
+                    lock_card::close(hwnd);
+                }
+                let countdown = matches!(&wanted, Some(LockCard::Lock(c)) if c.seconds.is_some());
+                if crate::ui::confirm::is_open() && !countdown {
+                    return;
+                }
+                if let (Some(wanted), Some(content)) = (wanted, content) {
+                    let shown = lock_card::show(self.hwnd, self.alert_anchor(), content);
+                    self.lock_card = shown.map(|hwnd| (hwnd, wanted));
+                }
+            }
+        }
+    }
+
+    /// A button on the PC lock card was clicked.
+    fn lock_card_clicked(&mut self, index: usize, hwnd: HWND) {
+        let Some((_, shown)) = self.lock_card.clone().filter(|(h, _)| *h == hwnd) else {
+            return;
+        };
+        match shown {
+            LockCard::Notice(..) => {
+                self.notices.pop_front();
+            }
+            LockCard::Lock(card) => {
+                let day = Some(card.day);
+                match card.actions.get(index) {
+                    Some(Action::Dismiss) => self.orch.dismiss_lock_card(&card),
+                    _ if crate::ui::confirm::is_open() => return,
+                    Some(Action::Postpone) => return self.run_lock_action(ID_LOCK_POSTPONE, day),
+                    Some(Action::SkipLate) => return self.run_lock_action(ID_LOCK_SKIP_LATE, day),
+                    Some(Action::EndPeriod) => return self.run_lock_action(ID_LOCK_END, day),
+                    None => {}
+                }
+            }
+        }
+        self.sync_lock_card();
+    }
+
+    /// Carry out a PC lock action from the menu or a card, on the lock it showed.
+    fn run_lock_action(&mut self, id: usize, day: Option<Day>) {
+        let events = match id {
+            ID_LOCK_POSTPONE => self.orch.postpone_lock(day),
+            ID_LOCK_SKIP if !self.confirm_skip_lock() => return,
+            ID_LOCK_SKIP => self.orch.skip_lock(day),
+            ID_LOCK_SKIP_LATE => self.orch.skip_late_lock(),
+            ID_LOCK_END if !self.confirm_end_period() => return,
+            ID_LOCK_END => self.orch.end_locked_period(),
+            _ => return,
+        };
+        self.apply_events(events);
+    }
+
+    /// Skipping a strict lock is confirmed first.
+    fn confirm_skip_lock(&mut self) -> bool {
+        let Status::Open {
+            lock, strict: true, ..
+        } = self.orch.lock_status()
+        else {
+            return true;
+        };
+        let at = format_when(lock, crate::os::lock::moment().wall);
+        self.ask(&crate::ui::confirm::Question {
+            eyebrow: "STRICT LOCK",
+            title: "Skip this lock?",
+            body: &format!("The PC will not lock at {at}."),
+            keep: "Keep the lock",
+            action: "Skip",
+        })
+    }
+
+    fn confirm_end_period(&mut self) -> bool {
+        if !self.orch.hold_lock_countdown() {
+            return false;
+        }
+        self.sync_lock_card();
+        let accepted = self.ask(&crate::ui::confirm::Question {
+            eyebrow: "PC LOCK",
+            title: "End the locked period?",
+            body: "The PC will not be locked again for this lock.",
+            keep: "Keep it",
+            action: "End locked period",
+        });
+        self.orch.release_lock_countdown();
+        self.sync_lock_card();
+        accepted
+    }
+
+    /// Ask a question, keeping everything else out of reach meanwhile.
+    fn ask(&mut self, question: &crate::ui::confirm::Question) -> bool {
+        self.set_interactive(false);
+        let accepted = crate::ui::confirm::ask(self.hwnd, question);
+        self.set_interactive(true);
+        accepted
+    }
+
+    /// Close the app, unless a strict lock refuses it.
+    fn request_exit(&mut self) {
+        match self.orch.exit_refusal() {
+            Some(refusal) => self.apply_events(vec![refusal]),
+            None => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+        }
+    }
+
+    fn run_forwarded(&mut self) {
+        match self.forwarded.pop_front() {
+            Some(Command::Quit) => self.request_exit(),
+            Some(cmd) => self.handle_command(&cmd),
+            None => {}
+        }
+    }
+
+    /// The tray menu's PC lock lines.
+    unsafe fn append_lock_menu(&mut self, lines: &mut MenuLines) {
+        self.menu_lock_day = None;
+        let now = crate::os::lock::moment().wall;
+        let when = |at: i64| format_when(at, now);
+        let keys = &self.orch.config.shortcuts;
+        let letter = |value: &String| shortcuts::menu_letter(keys, value);
+        let info = MF_STRING | MF_DISABLED;
+        let status = self.orch.lock_status();
+        if status == Status::Hidden {
+            return;
+        }
+        lines.separator();
+        match status {
+            Status::Hidden => {}
+            Status::Open {
+                day,
+                lock,
+                cutoff,
+                left,
+                today,
+                postpone_minutes,
+                ..
+            } => {
+                self.menu_lock_day = Some(day);
+                let text = format!(
+                    "PC locks at {}  \u{00B7}  cutoff {}",
+                    when(lock),
+                    when(cutoff)
+                );
+                lines.line(info, 0, &text, glyph::LOCK, None);
+                let flags = if left > 0 {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                lines.line(
+                    flags,
+                    ID_LOCK_POSTPONE,
+                    &format!("Postpone {postpone_minutes} min ({left} left)"),
+                    glyph::POSTPONE,
+                    letter(&keys.menu.postpone_lock),
+                );
+                let skip = match today {
+                    true => "Skip today's lock".to_string(),
+                    false => format!("Skip the {} lock", when(lock)),
+                };
+                lines.line(
+                    MF_STRING,
+                    ID_LOCK_SKIP,
+                    &skip,
+                    glyph::SKIP_LOCK,
+                    letter(&keys.menu.skip_lock),
+                );
+            }
+            Status::CutoffPassed { lock } => {
+                let text = format!("PC locks at {} (cutoff passed)", when(lock));
+                lines.line(info, 0, &text, glyph::LOCK, None);
+            }
+            Status::Next { lock } => {
+                let text = format!("Next PC lock {}", when(lock));
+                lines.line(info, 0, &text, glyph::LOCK, None);
+            }
+            Status::Skipped { next: Some(lock) } => {
+                let text = format!("PC lock skipped, next {}", when(lock));
+                lines.line(info, 0, &text, glyph::LOCK, None);
+            }
+            Status::Skipped { next: None } => {
+                lines.line(info, 0, "PC lock skipped", glyph::LOCK, None);
+            }
+            Status::Late { can_skip } => {
+                lines.line(info, 0, "Lock time passed, locking soon", glyph::LOCK, None);
+                if can_skip {
+                    lines.line(
+                        MF_STRING,
+                        ID_LOCK_SKIP_LATE,
+                        "Skip today's lock",
+                        glyph::SKIP_LOCK,
+                        letter(&keys.menu.skip_lock),
+                    );
+                }
+            }
+            Status::LockedUntil { end, can_end } => {
+                let text = format!("Locked until {}", when(end));
+                lines.line(info, 0, &text, glyph::LOCK, None);
+                if can_end {
+                    lines.line(
+                        MF_STRING,
+                        ID_LOCK_END,
+                        "End locked period...",
+                        glyph::UNLOCK,
+                        letter(&keys.menu.end_lock),
+                    );
+                }
+            }
+        }
     }
 
     /// Anchor visual alerts on the compact timer if shown, otherwise the
@@ -511,7 +871,7 @@ impl App {
 
     /// Run a command, applying the "strict focus" guard where it applies.
     fn handle_command(&mut self, cmd: &Command) {
-        if self.confirming {
+        if crate::ui::confirm::is_open() {
             return;
         }
         if self.needs_confirmation(cmd) && !self.confirm(cmd) {
@@ -562,12 +922,13 @@ impl App {
             }
             None => "A stray click shouldn't end a running focus session.".into(),
         };
-        self.confirming = true;
-        self.set_interactive(false);
-        let accepted = crate::ui::confirm::ask(self.hwnd, title, &body, action);
-        self.set_interactive(true);
-        self.confirming = false;
-        accepted
+        self.ask(&crate::ui::confirm::Question {
+            eyebrow: "STRICT FOCUS",
+            title,
+            body: &body,
+            keep: "Keep going",
+            action,
+        })
     }
 
     /// Disable the compact timer and settings so they cannot change the
@@ -583,27 +944,36 @@ impl App {
         }
     }
 
+    /// Build and show the tray menu.
+    ///
+    /// Menus put anything after a tab in the column on the right, which is
+    /// where a shortcut belongs. A global hotkey is shown only while hotkeys
+    /// are on and it parses, so the menu never advertises one that does
+    /// nothing. Each line's own key, set on the Hotkeys page, is shown there
+    /// too and handled in [`Self::menu_key`].
     pub fn show_menu(&mut self) {
-        if self.confirming {
+        if crate::ui::confirm::is_open() {
             return;
         }
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
+            let mut lines = MenuLines::new(menu);
             let running = self.orch.timer.state().is_running();
             let active = self.orch.timer.state().phase().is_some();
+            let keys = self.orch.config.shortcuts.clone();
+            let letter = |value: &String| shortcuts::menu_letter(&keys, value);
 
+            let heading = format!("{} - {}", crate::APP_NAME, self.orch.tooltip());
             let _ = AppendMenuW(
                 menu,
-                MF_STRING | MF_DISABLED,
-                0,
-                wide(&self.orch.tooltip()).as_pcwstr(),
+                MF_STRING,
+                ID_HEADING,
+                wide(&keyless(&plain(&heading))).as_pcwstr(),
             );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = SetMenuDefaultItem(menu, 0, 1);
+            set_menu_bitmap(menu, 0, crate::ui::menu_icon());
+            lines.separator();
 
-            // Menus put anything after a tab in the accelerator column, which
-            // is where a shortcut belongs. Only shown when the binding is
-            // actually enabled and parses, so the menu never advertises a
-            // shortcut that does nothing.
             let shortcut = |configured: &str| -> String {
                 if self.orch.config.hotkeys.enabled && hotkeys::parse(configured).is_some() {
                     configured.trim().to_string()
@@ -611,57 +981,97 @@ impl App {
                     String::new()
                 }
             };
-            let toggle_key = shortcut(&self.orch.config.hotkeys.toggle);
-            let skip_key = shortcut(&self.orch.config.hotkeys.skip);
+            let toggle_hotkey = shortcut(&self.orch.config.hotkeys.toggle);
+            let skip_hotkey = shortcut(&self.orch.config.hotkeys.skip);
 
-            let toggle_verb = match (active, running) {
-                (false, _) => "Start focus",
-                (true, true) => "Pause",
-                (true, false) => "Resume",
+            let (toggle_verb, toggle_glyph, toggle_key) = match (active, running) {
+                (false, _) => ("Start focus", glyph::PLAY, &keys.menu.start_focus),
+                (true, true) => ("Pause", glyph::PAUSE, &keys.menu.pause),
+                (true, false) => ("Resume", glyph::PLAY, &keys.menu.pause),
             };
-            let toggle_label = if toggle_key.is_empty() {
+            let toggle_label = if toggle_hotkey.is_empty() {
                 format!("{toggle_verb}\tClick")
             } else {
-                format!("{toggle_verb}\tClick  \u{2022}  {toggle_key}")
+                format!("{toggle_verb}\tClick  \u{2022}  {toggle_hotkey}")
             };
-            let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, wide(&toggle_label).as_pcwstr());
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(
-                menu,
+            lines.line(
                 MF_STRING,
-                ID_START_FOCUS,
-                wide("Start focus").as_pcwstr(),
+                ID_TOGGLE,
+                &toggle_label,
+                toggle_glyph,
+                letter(toggle_key),
             );
-            let _ = AppendMenuW(
-                menu,
+            if active {
+                let skip_label = if skip_hotkey.is_empty() {
+                    "Skip to next".to_string()
+                } else {
+                    format!("Skip to next\t{skip_hotkey}")
+                };
+                lines.line(
+                    MF_STRING,
+                    ID_SKIP,
+                    &skip_label,
+                    glyph::NEXT,
+                    letter(&keys.menu.skip),
+                );
+                lines.line(
+                    MF_STRING,
+                    ID_STOP,
+                    "Stop",
+                    glyph::STOP,
+                    letter(&keys.menu.stop),
+                );
+                lines.separator();
+                lines.line(
+                    MF_STRING,
+                    ID_START_FOCUS,
+                    "Start focus",
+                    glyph::FOCUS,
+                    letter(&keys.menu.start_focus),
+                );
+            }
+            lines.line(
                 MF_STRING,
                 ID_START_BREAK,
-                wide("Start break").as_pcwstr(),
+                "Start break",
+                glyph::BREAK,
+                letter(&keys.menu.start_break),
             );
-            let disabled = if active {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let skip_label = if skip_key.is_empty() {
-                "Skip to next".to_string()
-            } else {
-                format!("Skip to next\t{skip_key}")
-            };
-            let _ = AppendMenuW(menu, disabled, ID_SKIP, wide(&skip_label).as_pcwstr());
-            let _ = AppendMenuW(menu, disabled, ID_STOP, wide("Stop").as_pcwstr());
 
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            lines.separator();
+            let mut preset_lines = None;
             if let Ok(sub) = CreatePopupMenu() {
+                let mut sub_lines = MenuLines::new(sub);
                 let active_name = self.orch.config.preset().name;
                 for (i, p) in self.orch.config.presets.iter().enumerate() {
                     let mut flags = MF_STRING;
                     if p.name == active_name {
                         flags |= MF_CHECKED;
                     }
-                    let _ = AppendMenuW(sub, flags, ID_PRESET_BASE + i, wide(&p.name).as_pcwstr());
+                    let digit =
+                        char::from_digit(i as u32 + 1, 10).filter(|_| keys.enabled && i < 9);
+                    let label = match digit {
+                        Some(d) => format!("{d}  {}", plain(&p.name)),
+                        None => plain(&p.name),
+                    };
+                    let _ = AppendMenuW(
+                        sub,
+                        flags,
+                        ID_PRESET_BASE + i,
+                        wide(&keyless(&label)).as_pcwstr(),
+                    );
+                    if let Some(d) = digit {
+                        sub_lines.keys.push((d, i as u32));
+                    }
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, wide("Preset").as_pcwstr());
+                lines.line(
+                    MF_POPUP,
+                    sub.0 as usize,
+                    &format!("Preset: {}", plain(&active_name)),
+                    glyph::PRESET,
+                    letter(&keys.menu.preset),
+                );
+                preset_lines = Some(sub_lines);
             }
 
             let status = match self.orch.dnd_note() {
@@ -675,36 +1085,62 @@ impl App {
                     }
                 }
             };
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(&status).as_pcwstr());
+            lines.line(
+                MF_STRING | MF_DISABLED,
+                0,
+                &plain(&status),
+                glyph::QUIET,
+                None,
+            );
+            self.append_lock_menu(&mut lines);
 
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            lines.separator();
             let mini_label = if self.mini_hwnd.is_some() {
                 "Hide timer window"
             } else {
                 "Show timer window"
             };
-            let _ = AppendMenuW(menu, MF_STRING, ID_HIDE_MINI, wide(mini_label).as_pcwstr());
+            lines.line(
+                MF_STRING,
+                ID_HIDE_MINI,
+                mini_label,
+                glyph::WINDOW,
+                letter(&keys.menu.timer_window),
+            );
             if self.mini_hwnd.is_some() {
-                let _ = AppendMenuW(
-                    menu,
+                lines.line(
                     MF_STRING,
                     ID_RESET_MINI,
-                    wide("Reset window size").as_pcwstr(),
+                    "Reset window size",
+                    glyph::RESET,
+                    letter(&keys.menu.reset_window),
                 );
             }
-            let _ = AppendMenuW(
-                menu,
+            lines.line(
                 MF_STRING,
                 ID_SETTINGS,
-                wide("Settings...").as_pcwstr(),
+                "Settings...",
+                glyph::SETTINGS,
+                letter(&keys.menu.settings),
             );
-            let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_pcwstr());
+            lines.line(
+                MF_STRING,
+                ID_EXIT,
+                "Exit",
+                glyph::EXIT,
+                letter(&keys.menu.exit),
+            );
+
+            self.menu_keys = lines.keys_of_menu();
+            if let Some(sub_lines) = preset_lines {
+                self.menu_keys.extend(sub_lines.keys_of_menu());
+            }
 
             let mut pt = Default::default();
             let _ = GetCursorPos(&mut pt);
 
             let _ = SetForegroundWindow(self.hwnd);
+            self.menu_open = true;
             let _ = TrackPopupMenu(
                 menu,
                 TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
@@ -714,13 +1150,41 @@ impl App {
                 self.hwnd,
                 None,
             );
+            self.menu_open = false;
+            self.menu_keys.clear();
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
     }
 
+    /// The tray menu line chosen by a key pressed while the menu is open, as
+    /// the answer `WM_MENUCHAR` expects, or `None` if no line has that key.
+    ///
+    /// The menu's lines carry no `&` of their own: Windows would underline
+    /// such a letter only when the menu was opened from the keyboard, and it
+    /// would tie each line to a letter of its text.
+    fn menu_key(&self, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let typed = char::from_u32((wparam.0 & 0xFFFF) as u32)?.to_ascii_uppercase();
+        let (_, _, position) = self
+            .menu_keys
+            .iter()
+            .find(|(menu, key, _)| *menu == lparam.0 && *key == typed)?;
+        Some(LRESULT(((MNC_EXECUTE as isize) << 16) | *position as isize))
+    }
+
+    /// A key pressed in the compact timer window. Returns whether it was the
+    /// window's start and pause shortcut.
+    pub fn mini_key(&mut self, vk: u32) -> bool {
+        let keys = &self.orch.config.shortcuts;
+        if !shortcuts::pressed(keys, &keys.timer_window.start_pause, vk) {
+            return false;
+        }
+        self.mini_clicked();
+        true
+    }
+
     fn on_menu(&mut self, id: usize) {
-        if self.confirming {
+        if crate::ui::confirm::is_open() {
             return;
         }
         match id {
@@ -736,9 +1200,10 @@ impl App {
             }
             ID_RESET_MINI => self.reset_mini_window(),
             ID_SETTINGS => self.open_settings(),
-            ID_EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
+            ID_EXIT => self.request_exit(),
+            ID_LOCK_POSTPONE | ID_LOCK_SKIP | ID_LOCK_SKIP_LATE | ID_LOCK_END => {
+                self.run_lock_action(id, self.menu_lock_day)
+            }
             n if n >= ID_PRESET_BASE => {
                 let i = n - ID_PRESET_BASE;
                 if let Some(p) = self.orch.config.presets.get(i) {
@@ -751,7 +1216,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        if self.confirming {
+        if crate::ui::confirm::is_open() {
             return;
         }
         if let Some(h) = self.settings_hwnd {
@@ -766,7 +1231,14 @@ impl App {
 
     /// Called by the settings window when the user saves.
     pub fn apply_config(&mut self, new: Config) {
-        self.orch.replace_config(new);
+        if self.orch.replace_config(new) {
+            self.notices.push_back((
+                "Saved, but not for the coming lock".into(),
+                "Its cutoff has passed, so some lock changes start with a later lock. \
+                 Everything else applies now."
+                    .into(),
+            ));
+        }
         let _ = self.orch.config.save();
         self.register_hotkeys();
         self.sync_mini_window();
@@ -819,11 +1291,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
+                if !app.orch.has_lock_reports() {
+                    app.orch.set_lock_reports(crate::os::lock::register(hwnd));
+                }
                 let events = app.orch.tick();
                 app.apply_events(events);
+                app.perform_overdue_lock();
             }
             LRESULT(0)
         }
+
+        WM_MENUCHAR => match app.menu_key(wparam, lparam) {
+            Some(chosen) => chosen,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
 
         WM_HOTKEY => {
             match wparam.0 as i32 {
@@ -845,6 +1326,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_LOCK_CARD => {
+            app.lock_card_clicked(wparam.0, HWND(lparam.0 as *mut c_void));
+            LRESULT(0)
+        }
+
+        WM_FORWARDED => {
+            app.run_forwarded();
+            LRESULT(0)
+        }
+
+        WM_WTSSESSION_CHANGE => {
+            let events = app.orch.note_session(wparam.0 as u32, lparam.0 as u32);
+            app.apply_events(events);
+            LRESULT(0)
+        }
+
         WM_TIMECHANGE => {
             app.orch.note_time_change();
             LRESULT(0)
@@ -853,6 +1350,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_POWERBROADCAST => {
             let ev = wparam.0 as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                app.orch.refresh_session();
                 let events = app.orch.tick();
                 app.apply_events(events);
             }
@@ -866,11 +1364,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     std::slice::from_raw_parts((*cds).lpData as *const u8, (*cds).cbData as usize);
                 if let Ok(text) = std::str::from_utf8(bytes) {
                     if let Some(cmd) = Command::decode(text) {
-                        if matches!(cmd, Command::Quit) {
-                            let _ = DestroyWindow(hwnd);
-                        } else {
-                            app.handle_command(&cmd);
-                        }
+                        app.forwarded.push_back(cmd);
+                        let _ = PostMessageW(Some(hwnd), WM_FORWARDED, WPARAM(0), LPARAM(0));
                     }
                 }
             }
@@ -878,8 +1373,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_DESTROY => {
+            crate::os::lock::unregister(hwnd);
             app.mini_geometry_changed();
             session::save(&app.orch.timer);
+            app.orch.save_lock();
             crate::audit::log_stop();
             app.tray.remove();
             app.mute_tray.remove();
@@ -889,4 +1386,129 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// The icon-font glyphs shown beside the tray menu's lines. They match the
+/// icons of the settings window where the two show the same thing.
+mod glyph {
+    pub const PLAY: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const NEXT: &str = "\u{E893}";
+    pub const STOP: &str = "\u{E71A}";
+    pub const FOCUS: &str = "\u{E916}";
+    pub const BREAK: &str = "\u{EC32}";
+    pub const PRESET: &str = "\u{E8FD}";
+    pub const QUIET: &str = "\u{E708}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const UNLOCK: &str = "\u{E785}";
+    pub const POSTPONE: &str = "\u{E823}";
+    pub const SKIP_LOCK: &str = "\u{E711}";
+    pub const WINDOW: &str = "\u{E7F4}";
+    pub const RESET: &str = "\u{E72C}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const EXIT: &str = "\u{E7E8}";
+}
+
+/// Colour of the glyphs beside lines that cannot be chosen, matching the grey
+/// Windows draws their text in.
+const MENU_INFO: u32 = 0x6D6D6D;
+
+/// A menu being filled, with the key that chooses each of its lines while it
+/// is open.
+struct MenuLines {
+    menu: HMENU,
+    /// A key and the position of the line it chooses.
+    keys: Vec<(char, u32)>,
+}
+
+impl MenuLines {
+    fn new(menu: HMENU) -> Self {
+        MenuLines {
+            menu,
+            keys: Vec::new(),
+        }
+    }
+
+    /// Add a line with `glyph` in the icon column. Lines that cannot be chosen
+    /// get a grey glyph to go with their grey text, and no key. A line's key
+    /// is shown first in the shortcut column, before anything already after a
+    /// tab in `text`.
+    unsafe fn line(
+        &mut self,
+        flags: MENU_ITEM_FLAGS,
+        id: usize,
+        text: &str,
+        glyph: &str,
+        key: Option<char>,
+    ) {
+        let inert = flags.0 & (MF_GRAYED.0 | MF_DISABLED.0) != 0;
+        let key = key.filter(|_| !inert);
+        let text = match key {
+            Some(key) => match text.split_once('\t') {
+                Some((label, shortcuts)) => format!("{label}\t{key}  \u{2022}  {shortcuts}"),
+                None => format!("{text}\t{key}"),
+            },
+            None => text.to_string(),
+        };
+        let _ = AppendMenuW(self.menu, flags, id, wide(&keyless(&text)).as_pcwstr());
+        let position = GetMenuItemCount(Some(self.menu)) - 1;
+        if position < 0 {
+            return;
+        }
+        if let Some(key) = key {
+            self.keys.push((key, position as u32));
+        }
+        let colour = if inert {
+            MENU_INFO
+        } else {
+            crate::ui::fluent::TEXT
+        };
+        set_menu_bitmap(
+            self.menu,
+            position as u32,
+            crate::ui::fluent::glyph_bitmap(glyph, colour),
+        );
+    }
+
+    unsafe fn separator(&self) {
+        let _ = AppendMenuW(self.menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
+    /// The keys of this menu, labelled with the menu they belong to, the way
+    /// `WM_MENUCHAR` names it.
+    fn keys_of_menu(&self) -> Vec<(isize, char, u32)> {
+        let menu = self.menu.0 as isize;
+        self.keys.iter().map(|&(k, p)| (menu, k, p)).collect()
+    }
+}
+
+/// `text` as a menu shows it, without an `&` turning the next letter into
+/// the line's access key.
+fn plain(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// `text` with an invisible access key that no key can type.
+///
+/// A menu line without an access key is chosen by its first letter, which
+/// would make removed or changed shortcuts still work. With this, every key
+/// pressed in the menu reaches `WM_MENUCHAR`, where only the configured ones
+/// are honoured.
+fn keyless(text: &str) -> String {
+    format!("&\u{200B}{text}")
+}
+
+/// Put `bitmap` in the icon column of the menu line at `position`.
+unsafe fn set_menu_bitmap(
+    menu: HMENU,
+    position: u32,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+) {
+    let info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        hbmpItem: bitmap,
+        ..Default::default()
+    };
+    let _ = SetMenuItemInfoW(menu, position, true, &info);
 }

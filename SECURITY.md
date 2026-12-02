@@ -37,11 +37,23 @@ taskbar-focus.exe --explain
 It is read-only and works without the app running. Full detail, including the
 complete Windows API inventory, is in `--explain`.
 
-The behaviour is entirely opt-in: set `enabled = false` under `[dnd]` in the
+Do Not Disturb is entirely opt-in: set `enabled = false` under `[dnd]` in the
 config and no registry write, service control or `ntdll` lookup occurs at all.
+
+PC locks are off until you switch on a day. They lock the PC with
+`LockWorkStation`, and lock it again if it is unlocked during the locked period. The
+app always asks Windows to report locks and unlocks of your own session, even when
+every day is off. On a strict day the
+app's own Exit and `--quit` are refused between the cutoff and the end of the
+locked period. Signing out, shutting down, Task Manager and your password are
+never blocked. Some endpoint security products may notice a program that locks
+the PC repeatedly.
+
+**Start with Windows** is off by default. While it is on, the app keeps one value
+in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 ## Scope
 
 - No network access, no telemetry, no auto-update.
 - Runs as the invoking user; never requests elevation.
-- Writes only to `%APPDATA%\taskbar-focus\` and the `HKCU` value described above.
+- Writes only to `%APPDATA%\taskbar-focus\` and the `HKCU` values described above.

@@ -395,32 +395,22 @@ unsafe extern "system" fn overlay_wndproc(
             };
             let accent_brush = CreateSolidBrush(st.accent);
             FillRect(hdc, &stripe, accent_brush);
-
-            let badge = RECT {
-                left: 28,
-                top: 28,
-                right: 34,
-                bottom: 52,
-            };
-            FillRect(hdc, &badge, accent_brush);
             let _ = DeleteObject(accent_brush.into());
 
             SetBkMode(hdc, TRANSPARENT);
-            let old = SelectObject(hdc, st.font_eyebrow.into());
-            SetTextColor(hdc, rgb(0xD2, 0xCB, 0xC4));
-            let mut eyebrow: Vec<u16> = st.eyebrow.encode_utf16().collect();
-            let mut eyebrow_rc = RECT {
-                left: 48,
-                top: 28,
-                right: rc.right - 28,
-                bottom: 52,
-            };
-            DrawTextW(
+            crate::ui::paint_header(
                 hdc,
-                &mut eyebrow,
-                &mut eyebrow_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                RECT {
+                    left: 28,
+                    top: 28,
+                    right: rc.right - 28,
+                    bottom: 52,
+                },
+                st.font_eyebrow,
+                rgb(0xD2, 0xCB, 0xC4),
+                &st.eyebrow,
             );
+            let old = SelectObject(hdc, st.font_eyebrow.into());
 
             SelectObject(hdc, st.font_title.into());
             SetTextColor(hdc, rgb(0xF7, 0xF5, 0xF2));
