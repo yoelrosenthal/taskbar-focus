@@ -1,4 +1,4 @@
-# Taskbar-Focus
+# Taskbar Focus
 
 A focus timer for Windows that mutes notifications while you work and can end
 the working day by locking the PC.
@@ -32,8 +32,8 @@ running focus session.
 _Avoid_: Commitment mode, hard lock
 
 **Lock warning**:
-A notice that a cutoff, a lock time, or a lock after a late return or a start
-during a locked period is approaching.
+A notice that something is approaching: a cutoff, a lock time, or the lock that
+follows a late return or a start during a locked period.
 _Avoid_: Reminder, alert
 
 **Skip**:
@@ -43,7 +43,8 @@ lock time.
 _Avoid_: Dismiss, disable
 
 **Locked period**:
-The minimum time the PC must stay locked after a PC lock.
+The time the PC is kept locked after a PC lock, unless the rules let the user
+end it early.
 _Avoid_: Lockout, cooldown, grace period
 
 **Return window**:

@@ -162,7 +162,7 @@ contacts continue to follow your existing priority settings.
 
 ## PC lock
 
-Taskbar-Focus can end the working day by locking the PC. Choose the days and
+Taskbar Focus can end the working day by locking the PC. Choose the days and
 times in **Settings → PC lock**; every day is off at first.
 
 - **Before the cutoff** (30 minutes before the lock), a warning appears. You can
@@ -176,12 +176,12 @@ times in **Settings → PC lock**; every day is off at first.
   1-minute warning before the PC locks. On a normal day that warning offers
   **Skip today**.
 
-Make a day **Strict** to hold yourself to it: after the cutoff, Exit and changes to
+Make a day **Strict** to hold yourself to it: after the cutoff, Exit, `--quit` and changes to
 that day's lock are unavailable until the locked period ends. Signing out,
 shutting down, Task Manager and your password always work.
 
 Locking pauses a running timer and restores notifications. The lock only happens
-while Taskbar-Focus is running, so you may want **Start with Windows**, on the
+while Taskbar Focus is running, so you may want **Start with Windows**, on the
 **General** page of Settings. Task Manager's startup list can still switch that
 off.
 

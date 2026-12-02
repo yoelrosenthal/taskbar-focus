@@ -367,11 +367,13 @@ pub fn set_face(lf: &mut LOGFONTW, name: &str) {
     }
 }
 
-/// A glyph of the icon font as a 16 pixel bitmap with transparency, drawn in
-/// `colour`, for the icon column of a menu.
+/// A glyph of the icon font as a bitmap with transparency, drawn in `colour`,
+/// for the icon column of a menu. It is the size of a small icon, 16 pixels at
+/// normal scaling.
 ///
 /// Menus keep the bitmap they are given, so each glyph and colour is drawn
-/// once and kept for the life of the process.
+/// once and kept for the life of the process. A failed drawing is not kept,
+/// so the next menu tries again.
 pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -379,9 +381,13 @@ pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
     let key = (glyph.to_string(), colour);
-    let raw = *cache
-        .entry(key)
-        .or_insert_with(|| unsafe { draw_glyph(glyph, colour) });
+    if let Some(&raw) = cache.get(&key) {
+        return HBITMAP(raw as *mut _);
+    }
+    let raw = unsafe { draw_glyph(glyph, colour) };
+    if raw != 0 {
+        cache.insert(key, raw);
+    }
     HBITMAP(raw as *mut _)
 }
 

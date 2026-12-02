@@ -174,9 +174,10 @@ pub struct Occurrence {
     pub late: Option<Countdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<Period>,
-    /// When the short countdown of a second late return ends, in awake time.
-    #[serde(skip)]
-    pub late_short: Option<i64>,
+    /// The short countdown of a second late return. Saved, so that restarting
+    /// the app does not start it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_short: Option<Countdown>,
 }
 
 impl Occurrence {

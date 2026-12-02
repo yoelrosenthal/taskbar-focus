@@ -56,7 +56,9 @@ pub fn load() -> Loaded {
             return Loaded::Inaccessible;
         }
     };
-    let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
+    if let Err(e) = std::fs::rename(&path, path.with_extension("toml.bad")) {
+        crate::audit::log(&format!("lock: lock.toml could not be set aside: {e}"));
+    }
     crate::audit::log(&format!("lock: lock.toml was unreadable: {problem}"));
     Loaded::Damaged
 }

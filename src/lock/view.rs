@@ -82,7 +82,7 @@ impl Engine {
             return None;
         }
         self.period_card(now)
-            .or_else(|| self.late_card(now, zone))
+            .or_else(|| self.late_card(zone))
             .or_else(|| self.upcoming_card(now, zone))
             .or_else(|| self.cutoff_card(now, zone))
     }
@@ -149,7 +149,7 @@ impl Engine {
         })
     }
 
-    fn late_card(&self, now: Moment, zone: &dyn Zone) -> Option<Card> {
+    fn late_card(&self, zone: &dyn Zone) -> Option<Card> {
         if self.countdown_dismissed {
             return None;
         }
@@ -159,7 +159,7 @@ impl Engine {
             .iter()
             .find(|o| o.warning_of_late_return())?;
         let left = match o.late_short {
-            Some(until) => until - now.awake,
+            Some(short) => short.remaining,
             None => o.late?.remaining,
         };
         let skip = (!o.rules.day.strict).then_some(Action::SkipLate);

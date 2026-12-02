@@ -23,7 +23,7 @@ impl ClockTime {
     fn from_file(text: &str) -> Option<ClockTime> {
         let (h, m) = text.trim().split_once(':')?;
         let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
-        (h < 24 && m < 60).then_some(ClockTime(h * 60 + m))
+        (h < 24 && m < 60).then(|| ClockTime(h * 60 + m))
     }
 }
 

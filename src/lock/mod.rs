@@ -331,15 +331,18 @@ impl Engine {
         if let Some(d) = o.late.as_mut() {
             d.update(now);
         }
-        if !session.present() {
-            o.late_short = None;
+        if let Some(d) = o.late_short.as_mut() {
+            d.update(now);
+        }
+        if !session.present() && o.late_short.take().is_some() {
+            self.dirty = true;
         }
         let late_by = -o.remaining(now, zone);
         if late_by < 0 {
             return;
         }
-        if let Some(until) = o.late_short {
-            if now.awake >= until {
+        if let Some(short) = o.late_short {
+            if !short.running() {
                 self.attempt(i, step, out);
             }
             return;
@@ -363,8 +366,9 @@ impl Engine {
             Some(d) if step.witnessed(-d.remaining) && step.stayed => self.attempt(i, step, out),
             Some(_) if over => {}
             Some(_) => {
-                o.late_short = Some(now.awake + o.rules.relock_delay);
+                o.late_short = Some(Countdown::new(o.rules.relock_delay, now));
                 self.countdown_dismissed = false;
+                self.dirty = true;
             }
         }
     }

@@ -62,9 +62,11 @@ impl Tray {
         if !self.added {
             data.hIcon = crate::ui::app::shared_icon();
             self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
-            if !self.added {
-                return;
+            if self.added {
+                data.hIcon = icon;
+                let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
             }
+            return;
         }
         data.hIcon = icon;
         self.added = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();

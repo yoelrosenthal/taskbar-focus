@@ -117,8 +117,8 @@ pub fn report() -> String {
     if !cfg.dnd.enabled {
         s.push_str(
             "  With this disabled the program makes none of the registry writes\n  \
-             below and controls no services. It is then just a timer with a tray\n  \
-             icon - apart from the read-only state query described under MUTED\n  \
+             below and controls no services for Do Not Disturb. The only Do Not\n  \
+             Disturb state it reads is the read-only query described under MUTED\n  \
              INDICATOR, which only happens if you switched an indicator on.\n\n",
         );
     } else {
@@ -228,7 +228,8 @@ pub fn report() -> String {
 
     s.push_str(
         "SOURCE\n  \
-         Every action above is in src/os/ and documented there.\n  \
+         Every Windows call above is in src/os/ and documented there; the\n  \
+         PC lock rules are in src/lock/.\n  \
          Build it yourself with: cargo build --release\n",
     );
 

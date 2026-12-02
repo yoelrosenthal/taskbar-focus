@@ -37,8 +37,9 @@ taskbar-focus.exe --explain
 It is read-only and works without the app running. Full detail, including the
 complete Windows API inventory, is in `--explain`.
 
-Do Not Disturb is entirely opt-in: set `enabled = false` under `[dnd]` in the
-config and no registry write, service control or `ntdll` lookup occurs at all.
+Do Not Disturb is on by default and can be switched off: set `enabled = false`
+under `[dnd]` in the config and no registry write, service control or `ntdll`
+lookup occurs at all.
 
 PC locks are off until you switch on a day. They lock the PC with
 `LockWorkStation`, and lock it again if it is unlocked during the locked period. The

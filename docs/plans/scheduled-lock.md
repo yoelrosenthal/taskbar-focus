@@ -63,8 +63,8 @@ current time; output is effects. It never calls Windows.
   time before the gap, so that case is detected and corrected.
 - Before the cutoff a lock follows local time. At the cutoff its instant is
   fixed, so a time-zone change does not move it.
-- The cutoff latch applies to every day. Immutable settings apply only to strict
-  days and include the relock delay.
+- The cutoff latch applies to every day. On strict days the relock delay is also
+  fixed with the lock, as part of that day's lock in the Strict lock row.
 - The locked period starts at the first lock attempt, or at the lock time when
   the PC was observed to be locked then. Retries never move its end. With a zero
   period, retries stop after one minute, and strict restrictions hold until the
