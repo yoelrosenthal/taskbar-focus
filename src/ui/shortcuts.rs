@@ -200,7 +200,8 @@ pub fn pressed(keys: &Shortcuts, value: &str, vk: u32) -> bool {
     accel.vk == vk && accel.modifiers == held_modifiers()
 }
 
-fn held_modifiers() -> u32 {
+/// The modifier keys held down right now, as `MOD_*` flags.
+pub fn held_modifiers() -> u32 {
     let down = |vk: u16| unsafe { GetKeyState(i32::from(vk)) } < 0;
     let mut held = 0;
     if down(VK_CONTROL.0) {

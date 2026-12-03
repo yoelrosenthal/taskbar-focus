@@ -306,7 +306,8 @@ pub fn run(
             let handled = settings.is_some_and(|s| {
                 let keys = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                     .then(|| (*ptr).orch.config.shortcuts.clone());
-                keys.is_some_and(|k| crate::ui::settings::shortcut(s, &msg, &k))
+                crate::ui::settings::box_key(s, &msg)
+                    || keys.is_some_and(|k| crate::ui::settings::shortcut(s, &msg, &k))
                     || IsDialogMessageW(s, &msg).as_bool()
             });
             if !handled {

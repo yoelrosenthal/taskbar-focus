@@ -83,6 +83,49 @@ fn vk_from(name: &str) -> Option<u32> {
     })
 }
 
+/// `a` written the way [`parse_any`] reads it, such as `Ctrl+Shift+K`, or
+/// `None` for a key it has no name for.
+pub fn format(a: Accelerator) -> Option<String> {
+    let mut parts: Vec<String> = [
+        (MOD_CONTROL.0, "Ctrl"),
+        (MOD_ALT.0, "Alt"),
+        (MOD_SHIFT.0, "Shift"),
+        (MOD_WIN.0, "Win"),
+    ]
+    .iter()
+    .filter(|(flag, _)| a.modifiers & flag != 0)
+    .map(|(_, name)| name.to_string())
+    .collect();
+    parts.push(key_name(a.vk)?);
+    Some(parts.join("+"))
+}
+
+/// The name [`vk_from`] reads back as `vk`.
+fn key_name(vk: u32) -> Option<String> {
+    let f1 = u32::from(VK_F1.0);
+    if let Some(c) = char::from_u32(vk).filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return Some(c.to_string());
+    }
+    if (f1..f1 + 24).contains(&vk) {
+        return Some(format!("F{}", vk - f1 + 1));
+    }
+    let name = match vk {
+        _ if vk == u32::from(VK_SPACE.0) => "Space",
+        _ if vk == u32::from(VK_RETURN.0) => "Enter",
+        _ if vk == u32::from(VK_ESCAPE.0) => "Esc",
+        _ if vk == u32::from(VK_TAB.0) => "Tab",
+        _ if vk == u32::from(VK_PAUSE.0) => "Pause",
+        _ if vk == u32::from(VK_INSERT.0) => "Insert",
+        _ if vk == u32::from(VK_DELETE.0) => "Delete",
+        _ if vk == u32::from(VK_HOME.0) => "Home",
+        _ if vk == u32::from(VK_END.0) => "End",
+        _ if vk == u32::from(VK_PRIOR.0) => "PageUp",
+        _ if vk == u32::from(VK_NEXT.0) => "PageDown",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
 /// Registers hotkeys and unregisters them on drop.
 pub struct Hotkeys {
     hwnd: HWND,

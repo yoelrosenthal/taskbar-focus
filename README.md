@@ -55,6 +55,8 @@ and run it.
 3. Left-click again to pause or resume. Right-click for breaks, presets,
    settings, and other actions.
 
+![Taskbar Focus tray menu during a focus session, with today's PC lock and the postpone and skip actions](docs/images/tray-menu.png)
+
 Windows 11 may place new notification-area icons behind the **^** arrow. Open
 the overflow area and drag the Taskbar Focus icons onto the taskbar if you want
 them to remain visible.
@@ -110,8 +112,9 @@ Keyboard shortcuts also work inside the app. By default:
 - In Settings, Ctrl+K searches, Ctrl+S saves, Esc closes without saving, and
   Ctrl+Tab and Ctrl+Shift+Tab change page.
 
-Each one can be changed on the **Hotkeys** page. Clear a key to remove that
-shortcut, or switch off **Use keyboard shortcuts** to remove them all. In the
+Each one can be changed on the **Hotkeys** page: click its box and press the new
+key or combination. Press Backspace in a box to remove that shortcut, or switch
+off **Use keyboard shortcuts** to remove them all. In the
 timer window, Shift+F10 always opens the menu.
 
 ![Taskbar Focus Settings window on the Timer page](docs/images/settings-window.png)
@@ -162,28 +165,67 @@ contacts continue to follow your existing priority settings.
 
 ## PC lock
 
-Taskbar Focus can end the working day by locking the PC. Choose the days and
-times in **Settings → PC lock**; every day is off at first.
+Taskbar Focus can end the working day by locking the PC at a set time. It uses
+the normal Windows lock, the same as pressing <kbd>Win</kbd>+<kbd>L</kbd>, so
+your apps and open work stay as they are.
 
-- **Before the cutoff** (30 minutes before the lock), a warning appears. You can
-  postpone the lock from the warning or the tray menu, up to twice a day, or skip
-  it from the tray menu.
-- **After the cutoff**, the lock can no longer be postponed or skipped.
-- **During the locked period** (15 minutes), unlocking shows how long is left and
-  locks the PC again after 10 seconds. On a normal day, **End locked period**
-  stops this.
-- **If you come back late**, within 30 minutes of the lock time, you get a
-  1-minute warning before the PC locks. On a normal day that warning offers
-  **Skip today**.
+### Choosing the days
 
-Make a day **Strict** to hold yourself to it: after the cutoff, Exit, `--quit` and changes to
-that day's lock are unavailable until the locked period ends. Signing out,
-shutting down, Task Manager and your password always work.
+Open **Settings → PC lock**. Every day is off at first. Switch on the days you
+want, set a time for each one with the arrows beside the hour and minutes (or
+type it), and select **Save**.
 
-Locking pauses a running timer and restores notifications. The lock only happens
-while Taskbar Focus is running, so you may want **Start with Windows**, on the
-**General** page of Settings. Task Manager's startup list can still switch that
-off.
+![Taskbar Focus Settings on the PC lock page, with a 5:45 PM lock on weekdays](docs/images/settings-lock.png)
+
+Once a lock is set for today, the tray menu shows when it happens, for example
+**PC locks at 5:45 PM · cutoff 5:15 PM**.
+
+### What happens before the lock
+
+1. **A warning appears** 10 minutes before the cutoff. It says when the PC
+   locks and offers **Postpone 30 min**.
+
+   ![Taskbar Focus warning that the PC locks at 1:04 PM, with Postpone 30 min and Dismiss](docs/images/lock-warning.png)
+
+2. **Until the cutoff**, 30 minutes before the lock, you can still change your
+   mind. Choose **Postpone 30 min** from the warning or the tray menu, up to twice
+   a day, or **Skip today's lock** from the tray menu.
+3. **After the cutoff**, the lock can no longer be postponed or skipped.
+4. **One minute before the lock**, a last warning appears. Save your work.
+5. **The PC locks.** A running timer pauses, and notifications are restored.
+
+### After the lock
+
+For the next 15 minutes, the **locked period**, unlocking the PC shows how long
+is left and locks it again after 10 seconds. On a normal day, choose **End
+locked period** to stop this and keep working.
+
+If the PC could not lock on time, for example because it was asleep, and you
+come back within 30 minutes, you get a 1-minute warning and then the PC locks. On a normal
+day that warning offers **Skip today**.
+
+### Strict days
+
+Turn on **Strict** for a day to hold yourself to it. After that day's cutoff,
+**Exit**, `taskbar-focus --quit` and changes to that day's lock are unavailable
+until the locked period ends, and the warnings no longer offer **End locked
+period** or **Skip today**.
+
+Strict never locks you out. Signing out, shutting down, Task Manager, and your
+Windows password always work.
+
+### Changing the timing
+
+The **Timing** and **Advanced** sections further down the PC lock page set the
+cutoff, how long a postponement lasts, how many are allowed each day, the length
+of the locked period, and when each warning appears. The values above are the
+defaults.
+
+### Make sure it runs
+
+The lock only happens while Taskbar Focus is running. Turn on **Start with
+Windows** on the **General** page of Settings so it is there every day. Task
+Manager's startup list can still switch that off.
 
 ## Presets
 
