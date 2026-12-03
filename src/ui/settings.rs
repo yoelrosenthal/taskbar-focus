@@ -2460,8 +2460,9 @@ unsafe fn step_key(msg: &MSG) -> bool {
 /// its own waits for the key that goes with it. A key the box cannot take -
 /// anything but one letter or digit for the tray menu, a key without a
 /// modifier for a global hotkey, or a key with no name - leaves the box as it
-/// was. Key releases are used up too, so that releasing Alt does not open the
-/// window menu.
+/// was and is passed on, so the window's own keys such as Esc and Ctrl+S still
+/// work there. Key releases are used up, so that releasing Alt does not open
+/// the window menu.
 ///
 /// A global hotkey that is already registered reaches the app as a hotkey and
 /// never arrives here, so it cannot be recorded until it is changed elsewhere.
@@ -2484,10 +2485,11 @@ unsafe fn record_key(msg: &MSG) -> bool {
     if matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
         return true;
     }
+    if is_modifier(vk) {
+        return true;
+    }
     let text = if plain(VK_BACK) || plain(VK_DELETE) {
         Some(String::new())
-    } else if is_modifier(vk) {
-        None
     } else {
         let accel = hotkeys::Accelerator { modifiers, vk };
         let letter =
@@ -2498,15 +2500,16 @@ unsafe fn record_key(msg: &MSG) -> bool {
             _ => hotkeys::format(accel),
         }
     };
-    if let Some(text) = text {
-        let _ = SetWindowTextW(msg.hwnd, wide(&text).as_pcwstr());
-        SendMessageW(
-            msg.hwnd,
-            EM_SETSEL,
-            Some(WPARAM(usize::MAX)),
-            Some(LPARAM(-1)),
-        );
-    }
+    let Some(text) = text else {
+        return false;
+    };
+    let _ = SetWindowTextW(msg.hwnd, wide(&text).as_pcwstr());
+    SendMessageW(
+        msg.hwnd,
+        EM_SETSEL,
+        Some(WPARAM(usize::MAX)),
+        Some(LPARAM(-1)),
+    );
     true
 }
 
