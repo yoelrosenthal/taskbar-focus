@@ -2457,15 +2457,13 @@ unsafe fn step_key(msg: &MSG) -> bool {
 ///
 /// Backspace and Delete on their own empty the box, which removes the
 /// shortcut, and Tab and Shift+Tab still move between controls. A modifier on
-/// its own waits for the key that goes with it. A key the box cannot take -
-/// anything but one letter or digit for the tray menu, a key without a
-/// modifier for a global hotkey, or a key with no name - leaves the box as it
-/// was and is passed on, so the window's own keys such as Esc and Ctrl+S still
-/// work there. Key releases are used up, so that releasing Alt does not open
-/// the window menu.
+/// its own waits for the key that goes with it. A key the box refuses, see
+/// [`record`], leaves the box as it was and is passed on, so the window's own
+/// keys such as Esc and Ctrl+S still work there. Key releases are used up, so
+/// that releasing Alt does not open the window menu.
 ///
-/// A global hotkey that is already registered reaches the app as a hotkey and
-/// never arrives here, so it cannot be recorded until it is changed elsewhere.
+/// A global hotkey that is already registered reaches the app as a hotkey
+/// instead, and is recorded through [`record_hotkey`].
 unsafe fn record_key(msg: &MSG) -> bool {
     if !matches!(
         msg.message,
@@ -2488,29 +2486,57 @@ unsafe fn record_key(msg: &MSG) -> bool {
     if is_modifier(vk) {
         return true;
     }
-    let text = if plain(VK_BACK) || plain(VK_DELETE) {
-        Some(String::new())
-    } else {
-        let accel = hotkeys::Accelerator { modifiers, vk };
-        let letter =
-            char::from_u32(vk).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        match kind {
-            KeyBox::Local(Place::Menu) if modifiers != 0 || !letter => None,
-            KeyBox::Global if modifiers == 0 => None,
-            _ => hotkeys::format(accel),
+    if plain(VK_BACK) || plain(VK_DELETE) {
+        set_key_text(msg.hwnd, "");
+        return true;
+    }
+    record(msg.hwnd, kind, hotkeys::Accelerator { modifiers, vk })
+}
+
+/// A global hotkey pressed while a shortcut box of the settings window `hwnd`
+/// has the focus, with the `lparam` of its `WM_HOTKEY`. Returns whether the
+/// box recorded it, in which case its action must not run.
+pub fn record_hotkey(hwnd: HWND, lparam: LPARAM) -> bool {
+    unsafe {
+        let focus = GetFocus();
+        if !IsChild(hwnd, focus).as_bool() {
+            return false;
         }
+        let Some(kind) = key_box(focus) else {
+            return false;
+        };
+        let accel = hotkeys::Accelerator {
+            modifiers: (lparam.0 & 0xF) as u32,
+            vk: ((lparam.0 >> 16) & 0xFFFF) as u32,
+        };
+        record(focus, kind, accel)
+    }
+}
+
+/// Put `accel` into the shortcut box `edit` of kind `kind`, if the box can
+/// take it, and say whether it did. A tray menu box takes one letter or digit,
+/// a global hotkey needs a modifier, a key in the settings window must leave
+/// typing alone, and every key needs a name.
+unsafe fn record(edit: HWND, kind: KeyBox, accel: hotkeys::Accelerator) -> bool {
+    let letter =
+        char::from_u32(accel.vk).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let text = match kind {
+        KeyBox::Local(Place::Menu) if accel.modifiers != 0 || !letter => None,
+        KeyBox::Local(Place::Settings) if !shortcuts::typing_safe(accel) => None,
+        KeyBox::Global if accel.modifiers == 0 => None,
+        _ => hotkeys::format(accel),
     };
     let Some(text) = text else {
         return false;
     };
-    let _ = SetWindowTextW(msg.hwnd, wide(&text).as_pcwstr());
-    SendMessageW(
-        msg.hwnd,
-        EM_SETSEL,
-        Some(WPARAM(usize::MAX)),
-        Some(LPARAM(-1)),
-    );
+    set_key_text(edit, &text);
     true
+}
+
+/// Show `text` in the shortcut box `edit`, with the caret after it.
+unsafe fn set_key_text(edit: HWND, text: &str) {
+    let _ = SetWindowTextW(edit, wide(text).as_pcwstr());
+    SendMessageW(edit, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
 }
 
 /// Whether `vk` is Ctrl, Alt, Shift or Win, on either side.
@@ -3380,7 +3406,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let st = Box::from_raw(ptr);
             TIP_TEXT.with(|c| c.borrow_mut().clear());
-            for font in [st.font, st.small, st.bold, st.title, st.icons] {
+            for font in [
+                st.font,
+                st.small,
+                st.bold,
+                st.title,
+                st.icons,
+                st.title_icons,
+                st.chevrons,
+            ] {
                 let _ = DeleteObject(font.into());
             }
             for brush in [st.page_bg, st.card, st.field] {

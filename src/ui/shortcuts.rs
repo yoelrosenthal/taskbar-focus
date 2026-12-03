@@ -268,7 +268,7 @@ pub fn validate(keys: &Shortcuts) -> Result<(), String> {
 }
 
 /// Whether a key in the settings window leaves typing alone.
-fn typing_safe(a: hotkeys::Accelerator) -> bool {
+pub fn typing_safe(a: hotkeys::Accelerator) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F1, VK_F24};
     let with_command_key = a.modifiers & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) != 0;
     let function_key = (u32::from(VK_F1.0)..=u32::from(VK_F24.0)).contains(&a.vk);
