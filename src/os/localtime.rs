@@ -4,7 +4,7 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{
-    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_S1159, LOCALE_S2359, LOCALE_SSHORTTIME, LOCALE_STIME,
+    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_S1159, LOCALE_S2359, LOCALE_SSHORTTIME,
     TIME_FORMAT_FLAGS,
 };
 use windows::Win32::System::Time::{
@@ -136,40 +136,26 @@ pub fn format_time(time: ClockTime) -> String {
     }
 }
 
-/// Read a typed time: 24-hour or 12-hour, with `:` or the Windows separator,
-/// and AM/PM or the Windows markers.
-pub fn parse_time(text: &str) -> Option<ClockTime> {
-    let mut rest = text.trim().to_lowercase();
-    let mut afternoon = None;
-    let markers = [
-        (locale(LOCALE_S1159), false),
-        (locale(LOCALE_S2359), true),
-        ("am".into(), false),
-        ("pm".into(), true),
-    ];
-    for (marker, pm) in markers {
-        let marker = marker.to_lowercase();
-        if marker.is_empty() || afternoon.is_some() {
-            continue;
-        }
-        let without = rest
-            .strip_suffix(&marker)
-            .or_else(|| rest.strip_prefix(&marker))
-            .map(|r| r.trim().to_string());
-        if let Some(without) = without {
-            rest = without;
-            afternoon = Some(pm);
-        }
+/// The words Windows uses for morning and afternoon when it is set to a
+/// 12-hour clock, or `None` for a 24-hour clock.
+///
+/// The clock is 12-hour when the short time pattern has an `h` outside quoted
+/// text, so a pattern such as `HH 'h' mm` counts as 24-hour.
+pub fn day_halves() -> Option<[String; 2]> {
+    let pattern = locale(LOCALE_SSHORTTIME);
+    let twelve_hour = pattern
+        .split('\'')
+        .step_by(2)
+        .any(|unquoted| unquoted.contains('h'));
+    if !twelve_hour {
+        return None;
     }
-    let separator = locale(LOCALE_STIME).to_lowercase();
-    let (h, m) = rest
-        .split_once(':')
-        .or_else(|| rest.split_once(separator.as_str()))?;
-    let (h, m): (u16, u16) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
-    let h = match afternoon {
-        None if h < 24 => h,
-        Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
-        _ => return None,
+    let or = |text: String, fallback: &str| match text.trim() {
+        "" => fallback.to_string(),
+        word => word.to_string(),
     };
-    (m < 60).then_some(ClockTime(h * 60 + m))
+    Some([
+        or(locale(LOCALE_S1159), "AM"),
+        or(locale(LOCALE_S2359), "PM"),
+    ])
 }

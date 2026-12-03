@@ -306,7 +306,8 @@ pub fn run(
             let handled = settings.is_some_and(|s| {
                 let keys = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                     .then(|| (*ptr).orch.config.shortcuts.clone());
-                keys.is_some_and(|k| crate::ui::settings::shortcut(s, &msg, &k))
+                crate::ui::settings::box_key(s, &msg)
+                    || keys.is_some_and(|k| crate::ui::settings::shortcut(s, &msg, &k))
                     || IsDialogMessageW(s, &msg).as_bool()
             });
             if !handled {
@@ -1306,6 +1307,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             None => DefWindowProcW(hwnd, msg, wparam, lparam),
         },
 
+        WM_HOTKEY
+            if app
+                .settings_hwnd
+                .is_some_and(|s| crate::ui::settings::record_hotkey(s, lparam)) =>
+        {
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             match wparam.0 as i32 {
                 HOTKEY_TOGGLE => app.handle_command(&Command::Toggle),

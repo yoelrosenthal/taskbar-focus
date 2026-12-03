@@ -29,23 +29,28 @@ use windows::Win32::Graphics::Gdi::{
     RDW_ERASE, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::SS_ENDELLIPSIS;
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS};
 use windows::Win32::UI::Controls::{
     SetScrollInfo, BST_CHECKED, CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
-    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, NMCUSTOMDRAW, NM_CUSTOMDRAW,
-    ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
-    TTS_ALWAYSTIP, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
+    NMCUSTOMDRAW, NM_CUSTOMDRAW, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW,
+    WC_EDITW, WC_LISTBOXW, WC_STATICW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE,
+    EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
+    MOD_SHIFT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Config, LengthPreset, Preset, Shortcuts, WakePolicy};
-use crate::lock::settings::{DayLock, LockSettings};
-use crate::os::localtime::{format_time, parse_time, DAY_NAMES};
+use crate::lock::settings::{ClockTime, DayLock, LockSettings};
+use crate::os::localtime::{day_halves, DAY_NAMES};
 use crate::ui::app::App;
 use crate::ui::fluent::{self, rect, rgb, Look, Shape};
+use crate::ui::hotkeys;
 use crate::ui::shortcuts::{self, Place};
 use crate::ui::wide;
 
@@ -106,10 +111,14 @@ const ID_HOTKEYS: usize = 160;
 const ID_HK_TOGGLE: usize = 161;
 const ID_HK_SKIP: usize = 162;
 
-/// The first of seven weekday checkboxes; times and strict switches follow.
+/// The first of seven weekday checkboxes; the parts of each day's lock time
+/// and its strict switch follow, seven of each.
 const ID_LOCK_DAY: usize = 170;
-const ID_LOCK_TIME: usize = 180;
+const ID_LOCK_HOUR: usize = 180;
 const ID_LOCK_STRICT: usize = 190;
+const ID_LOCK_MINUTE: usize = 300;
+/// The AM/PM drop-down, only there when Windows uses a 12-hour clock.
+const ID_LOCK_HALF: usize = 310;
 const ID_LOCK_NUMBER: usize = 200;
 const ID_AUTOSTART: usize = 210;
 const ID_KEYS: usize = 220;
@@ -238,6 +247,8 @@ const NAV_Y: i32 = 72;
 const SEARCH_BOX: RECT = rect(12, 20, SIDEBAR_W - 12, 52);
 const CONTENT_X: i32 = SIDEBAR_W + 4;
 const TITLE_Y: i32 = 20;
+/// Where the current page's icon is painted, at the left of its title.
+const TITLE_ICON: RECT = rect(CONTENT_X, TITLE_Y, CONTENT_X + 32, TITLE_Y + 40);
 const PANE_Y: i32 = 76;
 const FOOTER_H: i32 = 64;
 const FOOTER_Y: i32 = CLIENT_H - FOOTER_H;
@@ -261,6 +272,20 @@ const SWITCH_CTL_W: i32 = 92;
 const FIELD_H: i32 = 32;
 /// Height of the text line inside a text box.
 const EDIT_H: i32 = 20;
+/// Width of the hour or minute box of a lock time, arrows included.
+const CLOCK_W: i32 = 66;
+/// Width of the up and down chevrons inside an hour or minute box.
+const SPIN_W: i32 = 18;
+/// The timer that repeats a held chevron.
+const SPIN_TIMER: usize = 1;
+/// How long a chevron must be held before it repeats, and how often it then
+/// repeats, in milliseconds.
+const SPIN_DELAY: u32 = 400;
+const SPIN_REPEAT: u32 = 60;
+/// Width of the colon between the hour and the minutes.
+const COLON_W: i32 = 12;
+/// Width of the AM/PM drop-down.
+const HALF_W: i32 = 76;
 /// Space between neighbouring cards.
 const GAP: i32 = 4;
 /// Extra left inset of an option nested under the switch that governs it.
@@ -326,9 +351,8 @@ struct Item {
     caption: HWND,
     /// The grey text under the caption, otherwise invalid.
     desc: HWND,
-    /// The time box and the strict switch of a [`Kind::Day`], otherwise
-    /// invalid.
-    day_controls: [HWND; 2],
+    /// The lock time and strict switch of a [`Kind::Day`], otherwise invalid.
+    day: DayControls,
     /// The glyph drawn in the card's icon column. Empty for rows with no card.
     icon: &'static str,
     /// Extra left inset, used to nest options under the switch that governs
@@ -340,6 +364,23 @@ struct Item {
     ctl_h: i32,
     /// Everything a search matches against, already lowercased.
     search: String,
+}
+
+/// The controls of a weekday's row after its own switch. `half` is invalid on
+/// a 24-hour clock.
+#[derive(Clone, Copy, Default)]
+struct DayControls {
+    hour: HWND,
+    colon: HWND,
+    minute: HWND,
+    half: HWND,
+    strict: HWND,
+}
+
+impl DayControls {
+    fn all(&self) -> [HWND; 5] {
+        [self.hour, self.colon, self.minute, self.half, self.strict]
+    }
 }
 
 /// A card to paint behind a row, in content coordinates, with the glyph that
@@ -358,6 +399,29 @@ struct Card {
 struct Field {
     rect: RECT,
     edit: HWND,
+    /// Whether up and down chevrons are painted at the right of the frame.
+    spin: bool,
+}
+
+impl Field {
+    /// The up and down chevrons of a box with [`Field::spin`], in content
+    /// coordinates.
+    fn chevrons(&self) -> [RECT; 2] {
+        let left = self.rect.right - 4 - SPIN_W;
+        let right = self.rect.right - 3;
+        let mid = (self.rect.top + self.rect.bottom) / 2;
+        [
+            rect(left, self.rect.top + 3, right, mid),
+            rect(left, mid, right, self.rect.bottom - 3),
+        ]
+    }
+}
+
+/// A chevron being held down: the box it steps and by how much.
+#[derive(Clone, Copy, PartialEq)]
+struct Spinning {
+    edit: HWND,
+    delta: i32,
 }
 
 struct State {
@@ -369,6 +433,10 @@ struct State {
     title: HFONT,
     /// The system icon font, for the glyph at the left of every card and page.
     icons: HFONT,
+    /// The icon font at the size of the page title, for the glyph beside it.
+    title_icons: HFONT,
+    /// A small icon font, for the chevrons inside an hour or minute box.
+    chevrons: HFONT,
     tooltip: HWND,
     /// The scrolling container holding every setting.
     pane: HWND,
@@ -383,6 +451,8 @@ struct State {
     cards: Vec<Card>,
     /// The frames of the visible text boxes.
     fields: Vec<Field>,
+    /// The chevron held down right now, which repeats on [`SPIN_TIMER`].
+    spinning: Option<Spinning>,
     page: usize,
     scroll: i32,
     /// Height of the currently laid out page, for the scroll range.
@@ -473,6 +543,8 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             bold: fonts.bold,
             title: fonts.title,
             icons: fonts.icons,
+            title_icons: fonts.title_icons,
+            chevrons: fonts.chevrons,
             tooltip: make_tooltip(hwnd),
             pane,
             page_bg: CreateSolidBrush(rgb(fluent::BACKGROUND)),
@@ -482,6 +554,7 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             items: Vec::new(),
             cards: Vec::new(),
             fields: Vec::new(),
+            spinning: None,
             page: 0,
             scroll: 0,
             content_h: 0,
@@ -510,6 +583,8 @@ struct Fonts {
     bold: HFONT,
     title: HFONT,
     icons: HFONT,
+    title_icons: HFONT,
+    chevrons: HFONT,
 }
 
 fn gui_fonts() -> Fonts {
@@ -541,12 +616,18 @@ fn gui_fonts() -> Fonts {
         let mut icon_lf = base;
         icon_lf.lfHeight = -16;
         icon_lf.lfWeight = 400;
+        let mut title_icon_lf = icon_lf;
+        title_icon_lf.lfHeight = -26;
+        let mut chevron_lf = icon_lf;
+        chevron_lf.lfHeight = -9;
         Fonts {
             body: sized(14, 400, &text),
             small: sized(12, 400, &text),
             bold: sized(14, 600, &text),
             title: sized(28, 600, &display),
             icons: fluent::icon_font(&icon_lf),
+            title_icons: fluent::icon_font(&title_icon_lf),
+            chevrons: fluent::icon_font(&chevron_lf),
         }
     }
 }
@@ -825,6 +906,31 @@ impl Rows {
         });
     }
 
+    /// A box that records a shortcut instead of taking typed text; see
+    /// [`record_key`]. It is read-only, so nothing can be typed or pasted into
+    /// it, and says "Press a key" while empty.
+    unsafe fn key_field(
+        &mut self,
+        icon: &'static str,
+        id: usize,
+        label: &str,
+        value: &str,
+        desc: &str,
+        help: &str,
+    ) {
+        self.field(icon, id, label, value, desc, help);
+        if let Ok(e) = GetDlgItem(Some(self.pane), id as i32) {
+            SendMessageW(e, EM_SETREADONLY, Some(WPARAM(1)), None);
+            let cue = wide("Press a key");
+            SendMessageW(
+                e,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue.as_pcwstr().0 as isize)),
+            );
+        }
+    }
+
     /// A drop-down. `options` are added in order and `selected` is preselected.
     #[allow(clippy::too_many_arguments)]
     unsafe fn combo(
@@ -838,6 +944,26 @@ impl Rows {
         help: &str,
     ) {
         let caption = self.caption(label, id);
+        let h = self.dropdown(id, options, selected, FIELD_W);
+        tip(self.tooltip, h, help);
+        let d = self.description(desc, id);
+        self.push(Row {
+            kind: Kind::Field,
+            hwnd: h,
+            caption,
+            desc: d,
+            icon,
+            ctl_h: 240,
+            label,
+            description: desc,
+            help,
+            ..Row::default()
+        });
+    }
+
+    /// A drop-down list `width` wide, with `options` in order and `selected`
+    /// preselected.
+    unsafe fn dropdown(&self, id: usize, options: &[&str], selected: usize, width: i32) -> HWND {
         let h = ctl(
             self.pane,
             WC_COMBOBOXW,
@@ -845,7 +971,7 @@ impl Rows {
             WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0),
             0,
             0,
-            FIELD_W,
+            width,
             240,
             id,
             self.font,
@@ -867,20 +993,18 @@ impl Rows {
             );
         }
         SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected)), None);
-        tip(self.tooltip, h, help);
-        let d = self.description(desc, id);
-        self.push(Row {
-            kind: Kind::Field,
-            hwnd: h,
-            caption,
-            desc: d,
-            icon,
-            ctl_h: 240,
-            label,
-            description: desc,
-            help,
-            ..Row::default()
-        });
+        h
+    }
+
+    /// A two-digit box for the hour or minutes of a lock time. The pane paints
+    /// up and down chevrons at its right; see [`Field::chevrons`] and
+    /// [`step_key`].
+    unsafe fn clock_box(&self, id: usize, value: &str, help: &str) -> HWND {
+        let e = self.edit(id, value, CLOCK_W - 22 - SPIN_W);
+        SetWindowLongW(e, GWL_STYLE, GetWindowLongW(e, GWL_STYLE) | ES_NUMBER);
+        SendMessageW(e, EM_LIMITTEXT, Some(WPARAM(2)), None);
+        tip(self.tooltip, e, help);
+        e
     }
 
     /// One weekday's lock, on a single line.
@@ -889,8 +1013,39 @@ impl Rows {
         let on = self.switch(ID_LOCK_DAY + index, name, lock.enabled, 48);
         tip(self.tooltip, on, "Lock the PC on this day.");
         let caption = self.caption(name, ID_LOCK_DAY + index);
-        let time = self.edit(ID_LOCK_TIME + index, &format_time(lock.time), 100);
-        tip(self.tooltip, time, "For example 5:45 PM or 17:45.");
+        let halves = day_halves();
+        let (hour_text, minute_text, afternoon) = clock_parts(lock.time, halves.is_some());
+        let hour = self.clock_box(
+            ID_LOCK_HOUR + index,
+            &hour_text,
+            "The hour of the lock. Use the arrows or the Up and Down keys.",
+        );
+        let colon = ctl(
+            self.pane,
+            WC_STATICW,
+            ":",
+            WINDOW_STYLE(SS_CENTER.0),
+            0,
+            0,
+            COLON_W,
+            EDIT_H,
+            0,
+            self.font,
+        );
+        painted_as(colon, paint_as::CARD);
+        let minute = self.clock_box(
+            ID_LOCK_MINUTE + index,
+            &minute_text,
+            "The minutes of the lock. Use the arrows or the Up and Down keys.",
+        );
+        let half = match &halves {
+            Some([am, pm]) => {
+                let h = self.dropdown(ID_LOCK_HALF + index, &[am, pm], afternoon as usize, HALF_W);
+                tip(self.tooltip, h, "Morning or afternoon.");
+                h
+            }
+            None => HWND::default(),
+        };
         let strict = self.switch(ID_LOCK_STRICT + index, "Strict", lock.strict, 104);
         let help = "After the cutoff, Exit is refused and this day's lock cannot be \
                     changed until its locked period ends.";
@@ -899,7 +1054,13 @@ impl Rows {
             kind: Kind::Day,
             hwnd: on,
             caption,
-            day_controls: [time, strict],
+            day: DayControls {
+                hour,
+                colon,
+                minute,
+                half,
+                strict,
+            },
             ctl_h: FIELD_H,
             label: name,
             description: "lock time strict",
@@ -993,7 +1154,7 @@ impl Rows {
             hwnd: row.hwnd,
             caption: row.caption,
             desc: row.desc,
-            day_controls: row.day_controls,
+            day: row.day,
             icon: row.icon,
             indent: row.indent,
             ctl_h: row.ctl_h,
@@ -1007,7 +1168,7 @@ struct Row<'a> {
     hwnd: HWND,
     caption: HWND,
     desc: HWND,
-    day_controls: [HWND; 2],
+    day: DayControls,
     icon: &'static str,
     indent: i32,
     ctl_h: i32,
@@ -1023,7 +1184,7 @@ impl Default for Row<'_> {
             hwnd: HWND::default(),
             caption: HWND::default(),
             desc: HWND::default(),
-            day_controls: [HWND::default(); 2],
+            day: DayControls::default(),
             icon: "",
             indent: 0,
             ctl_h: 0,
@@ -1108,9 +1269,9 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         WC_STATICW,
         PAGES[0],
         WINDOW_STYLE(WS_VISIBLE.0),
-        CONTENT_X,
+        CONTENT_X + TITLE_ICON.right - TITLE_ICON.left + 8,
         TITLE_Y,
-        PANE_W,
+        PANE_W - (TITLE_ICON.right - TITLE_ICON.left + 8),
         40,
         ID_TITLE,
         st.title,
@@ -1543,21 +1704,21 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Hotkeys work from any application.",
         "If another program already owns a combination, you will be told.",
     );
-    r.field(
+    r.key_field(
         "\u{E768}",
         ID_HK_TOGGLE,
         "Start / pause",
         &cfg.hotkeys.toggle,
-        "For example Ctrl+Alt+F. Leave blank to disable.",
-        "A modifier is required.",
+        "Click, then press the keys. Backspace removes it.",
+        "Needs Ctrl, Alt, Shift or Win.",
     );
-    r.field(
+    r.key_field(
         "\u{E893}",
         ID_HK_SKIP,
         "Skip to next",
         &cfg.hotkeys.skip,
-        "For example Ctrl+Alt+B. Leave blank to disable.",
-        "A modifier is required.",
+        "Click, then press the keys. Backspace removes it.",
+        "Needs Ctrl, Alt, Shift or Win.",
     );
 
     r.header(PAGE_HOTKEYS, "Keyboard shortcuts");
@@ -1566,7 +1727,7 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         ID_KEYS,
         "Use keyboard shortcuts",
         cfg.shortcuts.enabled,
-        "Clear any key below to remove just that shortcut.",
+        "To change one, click its box and press the new key. Backspace removes it.",
         "Keys that work while the app's menu or one of its windows is open.",
     );
     let mut place = None;
@@ -1592,13 +1753,13 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
             r.header(PAGE_HOTKEYS, title);
             r.note(note);
         }
-        r.field(
+        r.key_field(
             key.icon,
             ID_KEY + i,
             key.label,
             (key.get)(&cfg.shortcuts),
             "",
-            "Leave blank to remove this shortcut.",
+            "Click, then press the new key. Backspace removes this shortcut.",
         );
     }
 
@@ -1692,6 +1853,7 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
         let _ = SetWindowTextW(h, t.as_pcwstr());
         let _ = InvalidateRect(Some(h), None, true);
     }
+    let _ = InvalidateRect(Some(hwnd), Some(&TITLE_ICON), false);
 
     st.scroll = 0;
     set_scroll_range(st);
@@ -1704,13 +1866,10 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
 }
 
 unsafe fn hide(it: &Item) {
-    for h in [
-        it.hwnd,
-        it.caption,
-        it.desc,
-        it.day_controls[0],
-        it.day_controls[1],
-    ] {
+    for h in [it.hwnd, it.caption, it.desc]
+        .into_iter()
+        .chain(it.day.all())
+    {
         if !h.is_invalid() {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -1745,10 +1904,21 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             let _ = ShowWindow(h, SW_SHOW);
         }
     };
-    let mut text_box = |edit: HWND, x: i32, top: i32, w: i32| {
+    let mut text_box = |edit: HWND, spin: bool, x: i32, top: i32, w: i32| {
         let frame = rect(x, top, x + w, top + FIELD_H);
-        show(edit, x + 11, top + (FIELD_H - EDIT_H) / 2, w - 22, EDIT_H);
-        fields.push(Field { rect: frame, edit });
+        let spin_w = if spin { SPIN_W } else { 0 };
+        show(
+            edit,
+            x + 11,
+            top + (FIELD_H - EDIT_H) / 2,
+            w - 22 - spin_w,
+            EDIT_H,
+        );
+        fields.push(Field {
+            rect: frame,
+            edit,
+            spin,
+        });
     };
     let left = it.indent;
     let right = ITEM_W;
@@ -1791,7 +1961,7 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             match it.kind {
                 Kind::Check => show(it.hwnd, control_x, control_y, control_w, FIELD_H),
                 _ if it.ctl_h > FIELD_H => show(it.hwnd, control_x, control_y, control_w, it.ctl_h),
-                _ => text_box(it.hwnd, control_x, control_y, control_w),
+                _ => text_box(it.hwnd, false, control_x, control_y, control_w),
             }
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
@@ -1807,18 +1977,43 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
                 120,
                 EDIT_H,
             );
-            text_box(it.day_controls[0], left + 196, control_y, 122);
-            show(
-                it.day_controls[1],
-                right - 16 - 104,
-                control_y,
-                104,
-                FIELD_H,
-            );
+            let d = &it.day;
+            let text_y = y + (card_h - EDIT_H) / 2;
+            let mut x = left + 196;
+            text_box(d.hour, true, x, control_y, CLOCK_W);
+            x += CLOCK_W;
+            show(d.colon, x, text_y, COLON_W, EDIT_H);
+            x += COLON_W;
+            text_box(d.minute, true, x, control_y, CLOCK_W);
+            x += CLOCK_W + 8;
+            show(d.half, x, control_y, HALF_W, 240);
+            centre_closed_dropdown(d.half, x, control_y);
+            show(d.strict, right - 16 - 104, control_y, 104, FIELD_H);
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
         }
     }
+}
+
+/// Move the drop-down `h`, placed with its top at `top`, down so that its
+/// closed box sits in the middle of a [`FIELD_H`] line like the text boxes
+/// beside it. Windows decides the closed height itself.
+unsafe fn centre_closed_dropdown(h: HWND, x: i32, top: i32) {
+    if h.is_invalid() {
+        return;
+    }
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(h, &mut rc);
+    let offset = (FIELD_H - (rc.bottom - rc.top)) / 2;
+    let _ = SetWindowPos(
+        h,
+        None,
+        x,
+        top + offset.max(0),
+        0,
+        0,
+        SWP_NOZORDER | SWP_NOSIZE,
+    );
 }
 
 unsafe fn set_scroll_range(st: &State) {
@@ -1917,12 +2112,61 @@ unsafe fn paint_pane(st: &State, hwnd: HWND, hdc: HDC) {
         let enabled = IsWindowEnabled(f.edit).as_bool();
         let shapes = fluent::text_box(r, focus == f.edit, enabled, st.accent);
         fluent::smooth(mem, r, fluent::CARD, &shapes);
+        if f.spin {
+            paint_chevrons(st, mem, f, enabled);
+        }
     }
 
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old_bitmap);
     let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(mem);
+}
+
+/// Draw the up and down chevrons of the box `f` onto the pane's `hdc`, with a
+/// grey patch behind the one held down.
+unsafe fn paint_chevrons(st: &State, hdc: HDC, f: &Field, enabled: bool) {
+    let old_font = SelectObject(hdc, st.chevrons.into());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(
+        hdc,
+        rgb(if enabled {
+            fluent::TEXT_SECONDARY
+        } else {
+            fluent::TEXT_DISABLED
+        }),
+    );
+    for (chevron, (glyph, delta)) in f.chevrons().iter().zip([("\u{E70E}", 1), ("\u{E70D}", -1)]) {
+        let r = rect(
+            chevron.left,
+            chevron.top - st.scroll,
+            chevron.right,
+            chevron.bottom - st.scroll,
+        );
+        if st.spinning
+            == Some(Spinning {
+                edit: f.edit,
+                delta,
+            })
+        {
+            let patch = Shape::Rounded {
+                rect: rect(r.left, r.top + 1, r.right, r.bottom - 1),
+                radius: 3,
+                fill: fluent::SELECTED,
+                edge: None,
+            };
+            fluent::smooth(hdc, r, fluent::FIELD, &[patch]);
+        }
+        draw_icon(
+            hdc,
+            glyph,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+        );
+    }
+    SelectObject(hdc, old_font);
 }
 
 /// Draw one icon glyph, centred in the box it is given.
@@ -2166,6 +2410,154 @@ pub fn shortcut(hwnd: HWND, msg: &MSG, keys: &Shortcuts) -> bool {
     }
 }
 
+/// What a shortcut box on the Hotkeys page accepts.
+#[derive(Clone, Copy, PartialEq)]
+enum KeyBox {
+    /// A global hotkey, which needs a modifier.
+    Global,
+    /// A key used only inside the app, where it is checked on Save.
+    Local(Place),
+}
+
+/// The kind of shortcut box `h` is, if it is one.
+unsafe fn key_box(h: HWND) -> Option<KeyBox> {
+    match GetDlgCtrlID(h) as usize {
+        ID_HK_TOGGLE | ID_HK_SKIP => Some(KeyBox::Global),
+        id if (ID_KEY..ID_KEY + shortcuts::ALL.len()).contains(&id) => {
+            Some(KeyBox::Local(shortcuts::ALL[id - ID_KEY].place))
+        }
+        _ => None,
+    }
+}
+
+/// Keys that boxes of the settings window `hwnd` handle themselves, before
+/// any shortcut or dialog key: recording a shortcut, and stepping a lock time
+/// with Up and Down. Returns whether `msg` was used up, in which case it must
+/// not be passed on.
+pub fn box_key(hwnd: HWND, msg: &MSG) -> bool {
+    unsafe { IsChild(hwnd, msg.hwnd).as_bool() && (record_key(msg) || step_key(msg)) }
+}
+
+/// Up and Down in an hour or minute box step it, like its chevrons.
+unsafe fn step_key(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || !is_clock_box(msg.hwnd) {
+        return false;
+    }
+    let delta = match VIRTUAL_KEY(msg.wParam.0 as u16) {
+        VK_UP => 1,
+        VK_DOWN => -1,
+        _ => return false,
+    };
+    step_clock(msg.hwnd, delta);
+    true
+}
+
+/// Record a key pressed in a shortcut box, replacing the whole shortcut at
+/// once. Returns whether `msg` was used up.
+///
+/// Backspace and Delete on their own empty the box, which removes the
+/// shortcut, and Tab and Shift+Tab still move between controls. A modifier on
+/// its own waits for the key that goes with it. A key the box refuses, see
+/// [`record`], leaves the box as it was and is passed on, so the window's own
+/// keys such as Esc and Ctrl+S still work there. Key releases are used up, so
+/// that releasing Alt does not open the window menu.
+///
+/// A global hotkey that is already registered reaches the app as a hotkey
+/// instead, and is recorded through [`record_hotkey`].
+unsafe fn record_key(msg: &MSG) -> bool {
+    if !matches!(
+        msg.message,
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+    ) {
+        return false;
+    }
+    let Some(kind) = key_box(msg.hwnd) else {
+        return false;
+    };
+    let vk = msg.wParam.0 as u32;
+    let modifiers = shortcuts::held_modifiers();
+    let plain = |key: VIRTUAL_KEY| vk == u32::from(key.0) && modifiers == 0;
+    if vk == u32::from(VK_TAB.0) && modifiers & !MOD_SHIFT.0 == 0 {
+        return false;
+    }
+    if matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
+        return true;
+    }
+    if is_modifier(vk) {
+        return true;
+    }
+    if plain(VK_BACK) || plain(VK_DELETE) {
+        set_key_text(msg.hwnd, "");
+        return true;
+    }
+    record(msg.hwnd, kind, hotkeys::Accelerator { modifiers, vk })
+}
+
+/// A global hotkey pressed while a shortcut box of the settings window `hwnd`
+/// has the focus, with the `lparam` of its `WM_HOTKEY`. Returns whether the
+/// box recorded it, in which case its action must not run.
+pub fn record_hotkey(hwnd: HWND, lparam: LPARAM) -> bool {
+    unsafe {
+        let focus = GetFocus();
+        if !IsChild(hwnd, focus).as_bool() {
+            return false;
+        }
+        let Some(kind) = key_box(focus) else {
+            return false;
+        };
+        let accel = hotkeys::Accelerator {
+            modifiers: (lparam.0 & 0xF) as u32,
+            vk: ((lparam.0 >> 16) & 0xFFFF) as u32,
+        };
+        record(focus, kind, accel)
+    }
+}
+
+/// Put `accel` into the shortcut box `edit` of kind `kind`, if the box can
+/// take it, and say whether it did. A tray menu box takes one letter or digit,
+/// a global hotkey needs a modifier, a key in the settings window must leave
+/// typing alone, and every key needs a name.
+unsafe fn record(edit: HWND, kind: KeyBox, accel: hotkeys::Accelerator) -> bool {
+    let letter =
+        char::from_u32(accel.vk).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let text = match kind {
+        KeyBox::Local(Place::Menu) if accel.modifiers != 0 || !letter => None,
+        KeyBox::Local(Place::Settings) if !shortcuts::typing_safe(accel) => None,
+        KeyBox::Global if accel.modifiers == 0 => None,
+        _ => hotkeys::format(accel),
+    };
+    let Some(text) = text else {
+        return false;
+    };
+    set_key_text(edit, &text);
+    true
+}
+
+/// Show `text` in the shortcut box `edit`, with the caret after it.
+unsafe fn set_key_text(edit: HWND, text: &str) {
+    let _ = SetWindowTextW(edit, wide(text).as_pcwstr());
+    SendMessageW(edit, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+}
+
+/// Whether `vk` is Ctrl, Alt, Shift or Win, on either side.
+fn is_modifier(vk: u32) -> bool {
+    [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .iter()
+    .any(|k| u32::from(k.0) == vk)
+}
+
 /// `" (key)"` for a tooltip or the search box, or nothing when the shortcut
 /// is off or removed.
 fn key_hint(keys: &Shortcuts, value: &str) -> String {
@@ -2307,6 +2699,68 @@ unsafe fn combo_index(parent: HWND, id: usize) -> usize {
     }
 }
 
+/// A lock time as the text of its hour and minute boxes, and whether it is in
+/// the afternoon. On a 12-hour clock the hour runs from 1 to 12.
+fn clock_parts(time: ClockTime, twelve_hour: bool) -> (String, String, bool) {
+    let (h, m) = (time.0 / 60, time.0 % 60);
+    let hour = if twelve_hour {
+        ((h + 11) % 12 + 1).to_string()
+    } else {
+        format!("{h:02}")
+    };
+    (hour, format!("{m:02}"), h >= 12)
+}
+
+/// The lock time in an hour and minute box, with `afternoon` set only on a
+/// 12-hour clock, or `None` if either box is out of range.
+fn clock_time(hour: &str, minute: &str, afternoon: Option<bool>) -> Option<ClockTime> {
+    let h: u16 = hour.trim().parse().ok()?;
+    let m: u16 = minute.trim().parse().ok()?;
+    let h = match afternoon {
+        Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
+        None if h < 24 => h,
+        _ => return None,
+    };
+    (m < 60).then_some(ClockTime(h * 60 + m))
+}
+
+/// Whether `h` is the hour or minute box of a lock time.
+unsafe fn is_clock_box(h: HWND) -> bool {
+    let id = GetDlgCtrlID(h) as usize;
+    (ID_LOCK_HOUR..ID_LOCK_HOUR + 7).contains(&id)
+        || (ID_LOCK_MINUTE..ID_LOCK_MINUTE + 7).contains(&id)
+}
+
+/// Move the hour or minute box `edit` by `delta`, wrapping around at either
+/// end, and select the new value so typing replaces it. From an empty box, up
+/// gives the lowest value and down the highest.
+unsafe fn step_clock(edit: HWND, delta: i32) {
+    let id = GetDlgCtrlID(edit) as usize;
+    let twelve_hour = day_halves().is_some();
+    let (low, high, pad) = match id {
+        _ if (ID_LOCK_MINUTE..ID_LOCK_MINUTE + 7).contains(&id) => (0, 59, true),
+        _ if twelve_hour => (1, 12, false),
+        _ => (0, 23, true),
+    };
+    let mut buf = [0u16; 8];
+    let n = GetWindowTextW(edit, &mut buf) as usize;
+    let current = String::from_utf16_lossy(&buf[..n])
+        .trim()
+        .parse::<i32>()
+        .map_or(if delta > 0 { low - 1 } else { low }, |v| {
+            v.clamp(low, high)
+        });
+    let span = high - low + 1;
+    let next = (current - low + delta).rem_euclid(span) + low;
+    let text = if pad {
+        format!("{next:02}")
+    } else {
+        next.to_string()
+    };
+    let _ = SetWindowTextW(edit, wide(&text).as_pcwstr());
+    SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+}
+
 /// A duration field: `Ok(minutes)`, or `Err(())` if the text is unusable.
 fn parse_minutes(s: &str) -> Result<f64, ()> {
     s.trim()
@@ -2343,8 +2797,22 @@ unsafe fn read_preset(pane: HWND, base: &Preset) -> Result<Preset, &'static str>
 /// Read the Lock page, or say what is wrong with it.
 unsafe fn read_lock(pane: HWND, lock: &mut LockSettings) -> Result<(), String> {
     for (index, name) in DAY_NAMES.iter().enumerate() {
-        let time = parse_time(&text_of(pane, ID_LOCK_TIME + index))
-            .ok_or_else(|| format!("{name}'s lock needs a time such as 5:45 PM or 17:45."))?;
+        let afternoon = GetDlgItem(Some(pane), (ID_LOCK_HALF + index) as i32)
+            .is_ok()
+            .then(|| combo_index(pane, ID_LOCK_HALF + index) == 1);
+        let hours = if afternoon.is_some() {
+            "1 to 12"
+        } else {
+            "0 to 23"
+        };
+        let time = clock_time(
+            &text_of(pane, ID_LOCK_HOUR + index),
+            &text_of(pane, ID_LOCK_MINUTE + index),
+            afternoon,
+        )
+        .ok_or_else(|| {
+            format!("{name}'s lock needs an hour from {hours} and minutes from 0 to 59.")
+        })?;
         *lock.day_mut(index) = DayLock {
             enabled: checked(pane, ID_LOCK_DAY + index),
             time,
@@ -2524,7 +2992,13 @@ unsafe fn restore_defaults(st: &mut State) {
         let lock = d.lock.day(index);
         set_checked(pane, ID_LOCK_DAY + index, lock.enabled);
         set_checked(pane, ID_LOCK_STRICT + index, lock.strict);
-        set_text(ID_LOCK_TIME + index, &format_time(lock.time));
+        let twelve_hour = GetDlgItem(Some(pane), (ID_LOCK_HALF + index) as i32).ok();
+        let (hour, minute, afternoon) = clock_parts(lock.time, twelve_hour.is_some());
+        set_text(ID_LOCK_HOUR + index, &hour);
+        set_text(ID_LOCK_MINUTE + index, &minute);
+        if let Some(half) = twelve_hour {
+            SendMessageW(half, CB_SETCURSEL, Some(WPARAM(afternoon as usize)), None);
+        }
     }
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         set_text(ID_LOCK_NUMBER + i, &(n.get)(&d.lock).to_string());
@@ -2612,9 +3086,42 @@ unsafe fn linked_enabled(child: HWND) -> bool {
     }
 }
 
+/// Step a box for a chevron just pressed, and keep stepping on
+/// [`SPIN_TIMER`] while it is held.
+unsafe fn start_spin(st: &mut State, spin: Spinning) {
+    st.spinning = Some(spin);
+    step_clock(spin.edit, spin.delta);
+    SetCapture(st.pane);
+    SetTimer(Some(st.pane), SPIN_TIMER, SPIN_DELAY, None);
+    repaint_field(st, spin.edit);
+}
+
+/// Step the box of the held chevron again, faster from now on.
+unsafe fn repeat_spin(st: &mut State) {
+    let Some(spin) = st.spinning else {
+        let _ = KillTimer(Some(st.pane), SPIN_TIMER);
+        return;
+    };
+    step_clock(spin.edit, spin.delta);
+    SetTimer(Some(st.pane), SPIN_TIMER, SPIN_REPEAT, None);
+}
+
+/// Let go of the held chevron, if any.
+unsafe fn stop_spin(st: &mut State) {
+    let Some(spin) = st.spinning.take() else {
+        return;
+    };
+    let _ = KillTimer(Some(st.pane), SPIN_TIMER);
+    if GetCapture() == st.pane {
+        let _ = ReleaseCapture();
+    }
+    repaint_field(st, spin.edit);
+}
+
 /// Toggle the switch of the card under a click, the way a Windows 11 settings
-/// card does, or focus the text box whose frame was clicked.
-unsafe fn click_pane(st: &State, x: i32, y: i32) {
+/// card does, or focus the text box whose frame was clicked, stepping it when
+/// the click was on one of its chevrons.
+unsafe fn click_pane(st: &mut State, x: i32, y: i32) {
     let point = POINT {
         x,
         y: y + st.scroll,
@@ -2624,7 +3131,17 @@ unsafe fn click_pane(st: &State, x: i32, y: i32) {
         .iter()
         .find(|f| PtInRect(&f.rect, point).as_bool())
     {
-        let _ = SetFocus(Some(f.edit));
+        let edit = f.edit;
+        let [up, down] = f.chevrons();
+        let delta = match f.spin && IsWindowEnabled(edit).as_bool() {
+            true if PtInRect(&up, point).as_bool() => 1,
+            true if PtInRect(&down, point).as_bool() => -1,
+            _ => 0,
+        };
+        let _ = SetFocus(Some(edit));
+        if delta != 0 {
+            start_spin(st, Spinning { edit, delta });
+        }
         return;
     }
     let Some(card) = st.cards.iter().find(|c| PtInRect(&c.rect, point).as_bool()) else {
@@ -2683,6 +3200,14 @@ unsafe extern "system" fn pane_wndproc(
             click_pane(st, x, y);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == SPIN_TIMER => {
+            repeat_spin(st);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            stop_spin(st);
+            LRESULT(0)
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => paint_static(st, true, wparam, lparam),
         WM_VSCROLL => {
             let mut si = SCROLLINFO {
@@ -2713,9 +3238,9 @@ unsafe extern "system" fn pane_wndproc(
     }
 }
 
-/// Paint the window around the pane: the background, the search box and the
-/// line above the footer.
-unsafe fn paint_window(st: &State, hdc: HDC) {
+/// Paint the window around the pane: the background, the search box, the icon
+/// beside the page title and the line above the footer.
+unsafe fn paint_window(st: &State, hwnd: HWND, hdc: HDC) {
     FillRect(hdc, &rect(0, 0, CLIENT_W, CLIENT_H), st.page_bg);
     fluent::smooth(
         hdc,
@@ -2741,6 +3266,21 @@ unsafe fn paint_window(st: &State, hdc: HDC) {
         24,
         SEARCH_BOX.bottom - SEARCH_BOX.top,
     );
+    let page_icon = if query(hwnd).is_empty() {
+        PAGE_ICONS.get(st.page).copied().unwrap_or_default()
+    } else {
+        "\u{E721}"
+    };
+    SelectObject(hdc, st.title_icons.into());
+    SetTextColor(hdc, rgb(fluent::TEXT));
+    draw_icon(
+        hdc,
+        page_icon,
+        TITLE_ICON.left,
+        TITLE_ICON.top,
+        TITLE_ICON.right - TITLE_ICON.left,
+        TITLE_ICON.bottom - TITLE_ICON.top,
+    );
     SelectObject(hdc, old_font);
 }
 
@@ -2755,7 +3295,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint_window(&*ptr, hdc);
+            paint_window(&*ptr, hwnd, hdc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -2866,7 +3406,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let st = Box::from_raw(ptr);
             TIP_TEXT.with(|c| c.borrow_mut().clear());
-            for font in [st.font, st.small, st.bold, st.title, st.icons] {
+            for font in [
+                st.font,
+                st.small,
+                st.bold,
+                st.title,
+                st.icons,
+                st.title_icons,
+                st.chevrons,
+            ] {
                 let _ = DeleteObject(font.into());
             }
             for brush in [st.page_bg, st.card, st.field] {
