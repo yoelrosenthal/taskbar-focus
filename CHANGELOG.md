@@ -10,6 +10,15 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.6.1] - 2026-12-03
+
+### Changed
+
+- docs: describe Strict accurately, add cargo uninstall, and fuller alt text
+- docs: make the README shorter and simpler
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.6.0...v0.6.1
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
