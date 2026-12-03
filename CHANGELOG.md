@@ -10,6 +10,19 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- pick lock times with arrows, record shortcuts by pressing them
+
+### Fixed
+
+- record registered global hotkeys, refuse typing keys in Settings boxes, free the new fonts
+- pass on keys a shortcut box refuses, so Esc and Ctrl+S still work there
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.5.0...v0.6.0
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
