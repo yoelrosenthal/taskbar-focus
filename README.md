@@ -36,17 +36,17 @@ or run `cargo install taskbar-focus`.
 Taskbar Focus lives next to the clock. Click the ring to start or pause, and
 right-click for everything else.
 
-![Tray menu](docs/images/tray-menu.png)
+![Tray menu during a focus session, with pause, stop, presets and today's PC lock](docs/images/tray-menu.png)
 
 The ring is red during focus, green during a break and grey when idle. The
 crossed-out bell means notifications are muted.
 
-![Tray icons](docs/images/tray-icons.png)
+![Progress ring and muted-bell icons in the Windows notification area](docs/images/tray-icons.png)
 
 A small countdown window sits on the desktop. Drag it anywhere, or hide it from
 the menu.
 
-![Timer window](docs/images/timer-window.png)
+![Small timer window showing Focus 24:55](docs/images/timer-window.png)
 
 By default it runs a Pomodoro cycle: focus, short break, focus again, and a long
 break every fourth round. Presets for 25/5, 90/15 and 15/3 are included.
@@ -55,7 +55,7 @@ break every fourth round. Presets for 25/5, 90/15 and 15/3 are included.
 
 Double-click the tray icon to open Settings.
 
-![Settings](docs/images/settings-window.png)
+![Settings window on the Timer page, with preset and lengths](docs/images/settings-window.png)
 
 You can change the timer lengths, notifications and sounds, Do Not Disturb, the
 timer window and all keyboard shortcuts.
@@ -65,13 +65,14 @@ timer window and all keyboard shortcuts.
 Taskbar Focus can lock the PC at a set time, so the working day really ends.
 Pick the days and times in **Settings → PC lock**.
 
-![PC lock settings](docs/images/settings-lock.png)
+![PC lock settings with a 5:45 PM lock on weekdays](docs/images/settings-lock.png)
 
 You get a warning before the lock, and can postpone it or skip today until the
 cutoff, 30 minutes before. After the lock, unlocking within 15 minutes locks the
-PC again. Mark a day **Strict** if you don't want a way out.
+PC again. On a **Strict** day you also can't exit the app or end the locked
+period early. Signing out, shutting down and your password always work.
 
-![Lock warning](docs/images/lock-warning.png)
+![Warning that the PC locks at 1:04 PM, with Postpone 30 min and Dismiss](docs/images/lock-warning.png)
 
 The lock only happens while the app is running, so turn on **Start with
 Windows**.
@@ -101,8 +102,8 @@ text in `%APPDATA%\taskbar-focus`.
 
 ## Uninstall
 
-Turn off **Start with Windows**, then run `scoop uninstall taskbar-focus`, or
-delete the exe.
+Turn off **Start with Windows**, then run `scoop uninstall taskbar-focus` or
+`cargo uninstall taskbar-focus`, or delete the exe.
 
 ## License
 
