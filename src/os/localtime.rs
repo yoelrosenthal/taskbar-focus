@@ -87,14 +87,24 @@ fn locale(what: u32) -> String {
     String::from_utf16_lossy(&buffer[..(n as usize).saturating_sub(1)])
 }
 
-/// The time of day at an instant, in the Windows short format.
+/// An instant moved to the nearest whole minute. Times derived from the tick
+/// count land a few milliseconds either side of the minute they stand for, and
+/// truncating them would flicker between it and the minute before.
+fn nearest_minute(wall: i64) -> i64 {
+    (wall + MINUTE / 2).div_euclid(MINUTE) * MINUTE
+}
+
+/// The time of day at an instant, in the Windows short format, to the nearest
+/// minute.
 pub fn format_instant(wall: i64) -> String {
+    let wall = nearest_minute(wall);
     let local = utc_to_local(wall).unwrap_or(wall).rem_euclid(DAY_MS);
     format_time(ClockTime((local / MINUTE) as u16))
 }
 
 /// The time at an instant, with the weekday unless it is today.
 pub fn format_when(wall: i64, now: i64) -> String {
+    let wall = nearest_minute(wall);
     let day = Local.day_of(wall);
     let time = format_instant(wall);
     let name = DAY_NAMES[weekday(day)];
