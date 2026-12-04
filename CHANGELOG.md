@@ -10,6 +10,14 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.6.2] - 2026-12-04
+
+### Fixed
+
+- show PC lock times to the nearest minute
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.6.1...v0.6.2
+
 ## [0.6.1] - 2026-12-03
 
 ### Changed
