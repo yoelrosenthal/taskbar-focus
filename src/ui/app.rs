@@ -1234,9 +1234,10 @@ impl App {
     pub fn apply_config(&mut self, new: Config) {
         if self.orch.replace_config(new) {
             self.notices.push_back((
-                "Saved, but not for the coming lock".into(),
-                "Its cutoff has passed, so some lock changes start with a later lock. \
-                 Everything else applies now."
+                "Coming lock unchanged".into(),
+                "It is past its cutoff, so it keeps its old time and rules. Your lock \
+                 changes start with the lock after it. Everything else is saved and \
+                 applies now."
                     .into(),
             ));
         }
