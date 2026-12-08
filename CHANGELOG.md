@@ -10,6 +10,15 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.6.3] - 2026-12-08
+
+### Fixed
+
+- say only some lock changes wait for a later lock
+- explain clearly why a lock change waits for a later lock
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.6.2...v0.6.3
+
 ## [0.6.2] - 2026-12-04
 
 ### Fixed
