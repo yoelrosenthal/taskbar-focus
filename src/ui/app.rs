@@ -683,13 +683,13 @@ impl App {
             label: format!("{word} {}", format_bare(at)),
         };
         let ahead = |cutoff: Option<i64>, lock: i64| {
-            let mut marks: Vec<Mark> = cutoff.into_iter().map(|c| mark(c, "Cutoff")).collect();
-            marks.push(mark(lock, "Lock"));
+            let mut marks = vec![mark(lock, "Lock")];
+            marks.extend(cutoff.map(|c| mark(c, "Cutoff")));
             if locked > 0 {
                 marks.push(mark(lock + locked, "Until"));
             }
             Timeline {
-                start: now.min(lock - 2 * 60 * 60_000),
+                start: lock - 2 * 60 * 60_000,
                 end: lock + locked.max(5 * 60_000),
                 now,
                 marks,
@@ -731,21 +731,19 @@ impl App {
                     true => format!("cutoff in {}", span(cutoff - now)),
                     false => format!("cutoff {}", when(cutoff)),
                 };
-                let detail = format!(
-                    "In {}, {cutoff_text}, {left} {} left",
-                    span(lock - now),
-                    if left == 1 {
-                        "postponement"
-                    } else {
-                        "postponements"
-                    }
-                );
+                let detail = vec![
+                    format!("In {}, {cutoff_text}", span(lock - now)),
+                    match left {
+                        1 => "1 postponement left".into(),
+                        left => format!("{left} postponements left"),
+                    },
+                ];
                 let title = format!("PC locks at {}", when(lock));
                 (title, detail, Some(ahead(Some(cutoff), lock)), cutoff_soon)
             }
             Status::CutoffPassed { lock } => (
                 format!("PC locks at {}", when(lock)),
-                format!("In {}. The cutoff has passed.", span(lock - now)),
+                vec![format!("In {}. The cutoff has passed.", span(lock - now))],
                 Some(ahead(None, lock)),
                 true,
             ),
@@ -760,25 +758,25 @@ impl App {
                     }
                     _ => "PC locks soon".into(),
                 };
-                (title, "The lock time has passed.".into(), None, true)
+                (title, vec!["The lock time has passed.".into()], None, true)
             }
             Status::LockedUntil { end, can_end } => {
                 if can_end {
                     buttons.push("End locked period".into());
                     hover.actions.push(HoverAction::End);
                 }
-                let detail = match glance {
+                let detail = vec![match glance {
                     Some(Glance::Relock { ms, .. }) => {
                         format!("The PC locks again in {} s.", (ms + 999) / 1000)
                     }
                     _ => "Unlocking before then locks the PC again.".into(),
-                };
+                }];
                 let start = end - locked;
                 let timeline = Timeline {
                     start,
                     end,
                     now,
-                    marks: vec![mark(start, "Locked"), mark(end, "Until")],
+                    marks: vec![mark(end, "Until"), mark(start, "Locked")],
                 };
                 (
                     format!("Locked until {}", when(end)),
@@ -789,7 +787,7 @@ impl App {
             }
             Status::Next { lock } => (
                 format!("Next PC lock {}", when(lock)),
-                String::new(),
+                Vec::new(),
                 None,
                 false,
             ),

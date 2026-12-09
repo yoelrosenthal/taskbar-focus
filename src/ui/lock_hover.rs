@@ -32,7 +32,9 @@ pub const WM_LOCK_HOVER_CLOSED: u32 = WM_APP + 7;
 /// Added to a button's index when its drop-down arrow was clicked.
 pub const ARROW: usize = 0x1_0000;
 
-const W: i32 = 320;
+const W: i32 = 340;
+/// Height of one line of detail.
+const LINE_H: i32 = 20;
 const PAD: i32 = 18;
 const BUTTON_H: i32 = 32;
 const ARROW_W: i32 = 30;
@@ -44,7 +46,9 @@ const WATCH_MS: u32 = 150;
 const GRACE_MS: u64 = 400;
 const TIMER_WATCH: usize = 1;
 
-/// A point on the timeline, in Unix ms, with what it is called.
+/// A point on the timeline, in Unix ms, with what it is called. Marks are
+/// labelled in the order given, and a label that would overlap one already
+/// drawn is left out, so the most important mark comes first.
 #[derive(Clone, PartialEq)]
 pub struct Mark {
     pub at: i64,
@@ -64,7 +68,8 @@ pub struct Timeline {
 #[derive(Clone, PartialEq)]
 pub struct Content {
     pub title: String,
-    pub detail: String,
+    /// Lines under the title.
+    pub detail: Vec<String>,
     pub timeline: Option<Timeline>,
     pub buttons: Vec<String>,
     /// The button that also has a drop-down arrow.
@@ -109,7 +114,12 @@ fn height(content: &Content) -> i32 {
     } else {
         BUTTON_H + 14
     };
-    PAD + 24 + 22 + timeline + buttons + PAD
+    timeline_top(content) + timeline + buttons + PAD
+}
+
+/// Where the timeline starts, below the title and the detail.
+fn timeline_top(content: &Content) -> i32 {
+    PAD + 28 + LINE_H * content.detail.len() as i32 + 6
 }
 
 fn button_rect(index: usize, count: usize, h: i32) -> RECT {
@@ -279,6 +289,15 @@ unsafe fn fill(hdc: HDC, rc: RECT, colour: COLORREF) {
     let _ = DeleteObject(brush.into());
 }
 
+unsafe fn label_width(hdc: HDC, font: HFONT, s: &str) -> i32 {
+    let old = SelectObject(hdc, font.into());
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &units, &mut size);
+    SelectObject(hdc, old);
+    size.cx
+}
+
 /// The bar from the start to the end of the timeline, filled up to now, with
 /// a tick and a label under it for each mark.
 unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent: COLORREF) {
@@ -303,7 +322,8 @@ unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent
         },
         accent,
     );
-    for (i, mark) in line.marks.iter().enumerate() {
+    let mut placed: Vec<(i32, i32)> = Vec::new();
+    for mark in &line.marks {
         let x = x_of(mark.at);
         fill(
             hdc,
@@ -315,23 +335,25 @@ unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent
             },
             c(INK),
         );
-        let (l, r, how) = match i {
-            0 if line.marks.len() > 1 => (x - 4, x + 140, DT_LEFT),
-            i if i + 1 == line.marks.len() && line.marks.len() > 1 => (x - 140, x + 4, DT_RIGHT),
-            _ => (x - 70, x + 70, DT_CENTER),
-        };
+        let width = label_width(hdc, st.font_small, &mark.label);
+        let l = (x - width / 2).clamp(4, W - 4 - width);
+        let r = l + width;
+        if placed.iter().any(|&(pl, pr)| l < pr + 8 && r + 8 > pl) {
+            continue;
+        }
+        placed.push((l, r));
         text(
             hdc,
             st.font_small,
             c(INK_DIM),
             &mark.label,
             RECT {
-                left: l.max(0),
+                left: l,
                 top: top + 18,
-                right: r.min(W),
+                right: r + 1,
                 bottom: top + 36,
             },
-            how | DT_SINGLELINE,
+            DT_LEFT | DT_SINGLELINE,
         );
     }
     let now = x_of(line.now);
@@ -407,16 +429,19 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
         row(PAD, PAD + 24),
         how,
     );
-    text(
-        hdc,
-        st.font_body,
-        c(INK_DIM),
-        &st.content.detail,
-        row(PAD + 26, PAD + 46),
-        how,
-    );
+    for (i, line) in st.content.detail.iter().enumerate() {
+        let top = PAD + 28 + LINE_H * i as i32;
+        text(
+            hdc,
+            st.font_body,
+            c(INK_DIM),
+            line,
+            row(top, top + LINE_H),
+            how,
+        );
+    }
     if let Some(line) = &st.content.timeline {
-        paint_timeline(hdc, st, line, PAD + 56, accent);
+        paint_timeline(hdc, st, line, timeline_top(&st.content), accent);
     }
     let count = st.content.buttons.len();
     for (i, label) in st.content.buttons.iter().enumerate() {
