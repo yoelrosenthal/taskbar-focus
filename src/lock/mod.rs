@@ -21,9 +21,9 @@ pub use view::{Action, Card, CardKind, Status};
 
 use occurrence::{AwakeCountdown, Countdown, Fixed, Occurrence, Period, Rules};
 use serde::{Deserialize, Serialize};
-use settings::{weekday, Day, LockSettings, MINUTE};
+use settings::{postpone_lengths, weekday, Day, LockSettings, MINUTE};
 
-/// Length of the warning after a late return or a start during a locked period.
+/// Length of the warning after a late return.
 const RETURN_WARNING: i64 = MINUTE;
 /// How long Windows may take to confirm a lock.
 const CONFIRM_WITHIN: i64 = 5_000;
@@ -94,10 +94,6 @@ impl Saved {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Enforcer {
     Idle,
-    /// The app started during a locked period.
-    Startup,
-    /// Too little of the period was left at startup to lock again.
-    Exempt,
     /// Waiting for Windows to confirm a lock begun at this awake time.
     Attempting {
         since: i64,
@@ -169,9 +165,6 @@ impl Engine {
         engine.finish_zero_periods(&mut out);
         engine.prepare(now, zone);
         engine.update_periods(now);
-        if engine.in_period() {
-            engine.enforcer = Enforcer::Startup;
-        }
         engine.apply_settings(settings, now, zone);
         (engine, out)
     }
@@ -315,9 +308,6 @@ impl Engine {
         for o in self.saved.occurrences.iter_mut().filter(|o| o.active()) {
             let Some(p) = o.period.as_mut() else { continue };
             p.left.update(now);
-            if let Some(s) = p.startup.as_mut() {
-                s.update(now);
-            }
             if !p.left.running() || (o.rules.locked == 0 && p.confirmed) {
                 o.done = true;
                 self.dirty = true;
@@ -383,7 +373,6 @@ impl Engine {
         o.period = Some(Period {
             confirmed: false,
             left: Countdown::new(length, step.now),
-            startup: None,
         });
         o.late_short = None;
         self.failure_reported = false;
@@ -396,7 +385,6 @@ impl Engine {
         o.period = Some(Period {
             confirmed: true,
             left: Countdown::new(o.rules.locked - late_by, now),
-            startup: None,
         });
         self.dirty = true;
         out.push(Effect::AlreadyLocked);
@@ -436,7 +424,6 @@ impl Engine {
         let awake = step.now.awake;
         match self.enforcer {
             Enforcer::Idle => self.begin_relock(awake),
-            Enforcer::Exempt => {}
             Enforcer::Attempting {
                 since,
                 known_unlocked,
@@ -455,7 +442,6 @@ impl Engine {
             Enforcer::Retry { at } if awake >= at => self.lock_now(step, out),
             Enforcer::Relock { until } if awake >= until => self.lock_now(step, out),
             Enforcer::Attempting { .. } | Enforcer::Retry { .. } | Enforcer::Relock { .. } => {}
-            Enforcer::Startup => self.enforce_startup(step, out),
         }
     }
 
@@ -487,32 +473,6 @@ impl Engine {
         self.countdown_dismissed = false;
     }
 
-    /// The one warning given when the app starts during a locked period.
-    fn enforce_startup(&mut self, step: Step, out: &mut Vec<Effect>) {
-        let Some(period) = self.longest_period() else {
-            return;
-        };
-        match period.startup {
-            None if period.left.remaining <= RETURN_WARNING => self.enforcer = Enforcer::Exempt,
-            None => {
-                period.startup = Some(Countdown::new(RETURN_WARNING, step.now));
-                self.dirty = true;
-            }
-            Some(s) if s.running() => {}
-            Some(_) if step.stayed => self.lock_now(step, out),
-            Some(_) => self.begin_relock(step.now.awake),
-        }
-    }
-
-    fn longest_period(&mut self) -> Option<&mut Period> {
-        self.saved
-            .occurrences
-            .iter_mut()
-            .filter(|o| o.active())
-            .filter_map(|o| o.period.as_mut())
-            .max_by_key(|p| p.left.remaining)
-    }
-
     /// Hold the countdown while the user is asked to confirm ending the period,
     /// if it may be ended.
     pub fn hold(&mut self, now: Moment) -> bool {
@@ -531,11 +491,6 @@ impl Engine {
         match &mut self.enforcer {
             Enforcer::Relock { until } => *until += by,
             Enforcer::Retry { at } => *at += by,
-            Enforcer::Startup => {
-                if let Some(s) = self.longest_period().and_then(|p| p.startup.as_mut()) {
-                    s.extend(by);
-                }
-            }
             _ => {}
         }
     }
@@ -573,19 +528,35 @@ impl Engine {
             .filter(|&i| day.map_or(true, |d| d == self.saved.occurrences[i].day))
     }
 
-    /// Postpone the coming lock, or only `day`'s. False when it is too late or
-    /// no postponement is left.
-    pub fn postpone(&mut self, day: Option<Day>, now: Moment, zone: &dyn Zone) -> bool {
+    /// Postpone the coming lock, or only `day`'s, by `minutes`, or by the
+    /// longest postponement when `None`. False when it is too late, no
+    /// postponement is left, or `minutes` is not one of [`postpone_lengths`].
+    ///
+    /// A postponement that leaves the new cutoff inside its warning does not
+    /// bring that warning back at once: the user has just decided.
+    pub fn postpone(
+        &mut self,
+        day: Option<Day>,
+        minutes: Option<i64>,
+        now: Moment,
+        zone: &dyn Zone,
+    ) -> bool {
         let Some(i) = self.adjustable_on(day, now, zone) else {
             return false;
         };
         let o = &mut self.saved.occurrences[i];
-        if o.postponements_left() == 0 {
+        let longest = o.rules.postpone / MINUTE;
+        let minutes = minutes.unwrap_or(longest);
+        if o.postponements_left() == 0 || !postpone_lengths(longest).contains(&minutes) {
             return false;
         }
-        o.postponed += o.rules.postpone;
+        o.postponed += minutes * MINUTE;
         o.postponements += 1;
         o.lock_dismissed = false;
+        let cutoff = o.cutoff_instant(zone);
+        if cutoff - now.wall <= o.rules.warn_before_cutoff {
+            o.cutoff_dismissed = Some(cutoff);
+        }
         self.dirty = true;
         true
     }

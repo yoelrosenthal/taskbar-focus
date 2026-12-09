@@ -8,7 +8,7 @@
 use std::sync::Once;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::lock::settings::postpone_lengths;
 use crate::lock::{Action, Card, CardKind};
 use crate::os::localtime::format_when;
 use crate::ui::alert::monitor_work;
@@ -24,8 +25,15 @@ use crate::ui::wide;
 const CLASS: &str = "TaskbarFocusLockCard";
 const DIM_CLASS: &str = "TaskbarFocusLockDim";
 
-/// Posted to the owner when a button is clicked: `wparam` is its index.
+/// Posted to the owner when a button is clicked: `wparam` is its index,
+/// with [`ARROW`] added when it was the button's drop-down arrow.
 pub const WM_LOCK_CARD: u32 = WM_APP + 4;
+
+/// Added to a button's index when its drop-down arrow was clicked.
+pub const ARROW: usize = 0x1_0000;
+
+/// Width of a split button's drop-down arrow.
+const ARROW_W: i32 = 34;
 
 const W: i32 = 460;
 const H: i32 = 248;
@@ -37,6 +45,8 @@ pub struct Content {
     pub title: String,
     pub body: String,
     pub buttons: Vec<String>,
+    /// The button that also has a drop-down arrow.
+    pub split: Option<usize>,
     /// Darken the screen behind the card.
     pub dim: bool,
 }
@@ -47,6 +57,7 @@ impl Content {
             title: title.into(),
             body: body.into(),
             buttons: vec!["Dismiss".into()],
+            split: None,
             dim: true,
         }
     }
@@ -71,10 +82,6 @@ impl Content {
                 format!("PC locks in {seconds} s"),
                 format!("The lock was due at {at}."),
             ),
-            CardKind::Startup => (
-                format!("PC locks in {seconds} s"),
-                format!("The locked period lasts until {at}."),
-            ),
             CardKind::Relock => (
                 format!("Locked until {at}"),
                 format!("The PC locks again in {seconds} s."),
@@ -84,10 +91,16 @@ impl Content {
                 format!("Windows did not respond. Trying again until {at}."),
             ),
         };
+        let lengths = postpone_lengths(card.postpone_minutes).len();
         Content {
             title,
             body,
             buttons: card.actions.iter().map(|a| label(*a, card)).collect(),
+            split: card
+                .actions
+                .iter()
+                .position(|a| *a == Action::Postpone)
+                .filter(|_| lengths > 1),
             dim: card.seconds.is_none(),
         }
     }
@@ -323,7 +336,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
     let count = st.content.buttons.len();
     for (i, label) in st.content.buttons.iter().enumerate() {
         let main = i + 1 == count;
-        let pressed = st.pressed == Some(i);
+        let pressed = st.pressed.is_some_and(|p| p & !ARROW == i);
         let color = match (main, pressed) {
             (true, false) => accent,
             (true, true) => rgb(0xAE, 0x40, 0x2F),
@@ -331,6 +344,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
             (false, true) => rgb(0x2C, 0x29, 0x26),
         };
         let rc = button_rect(i, count);
+        let split = st.content.split == Some(i);
         let brush = CreateSolidBrush(color);
         let pen = CreatePen(PS_SOLID, 1, color);
         let old_brush = SelectObject(hdc, brush.into());
@@ -340,25 +354,75 @@ unsafe fn paint(hdc: HDC, st: &State) {
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(brush.into());
         let _ = DeleteObject(pen.into());
+        let label_rc = match split {
+            true => paint_arrow(hdc, rc),
+            false => rc,
+        };
         text(
             hdc,
             st.font_body,
             rgb(0xFF, 0xFF, 0xFF),
             label,
-            rc,
+            label_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     }
 }
 
+/// Draw the divider and chevron of a split button. Returns what is left for
+/// its label.
+unsafe fn paint_arrow(hdc: HDC, rc: RECT) -> RECT {
+    let left = rc.right - ARROW_W;
+    fill(
+        hdc,
+        RECT {
+            left,
+            top: rc.top + 8,
+            right: left + 1,
+            bottom: rc.bottom - 8,
+        },
+        rgb(0x5A, 0x55, 0x50),
+    );
+    let cx = left + ARROW_W / 2;
+    let cy = (rc.top + rc.bottom) / 2 + 2;
+    let pen = CreatePen(PS_SOLID, 2, rgb(0xFF, 0xFF, 0xFF));
+    let old = SelectObject(hdc, pen.into());
+    let _ = MoveToEx(hdc, cx - 5, cy - 3, None);
+    let _ = LineTo(hdc, cx, cy + 2);
+    let _ = LineTo(hdc, cx + 5, cy - 3);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen.into());
+    RECT { right: left, ..rc }
+}
+
+/// Where a menu opened from button `index`'s arrow should appear, in screen
+/// coordinates: below the button, right-aligned with it.
+pub fn arrow_point(hwnd: HWND, index: usize) -> POINT {
+    unsafe {
+        let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+        let count = st.as_ref().map_or(1, |st| st.content.buttons.len()).max(1);
+        let rc = button_rect(index.min(count - 1), count);
+        let mut pt = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        pt
+    }
+}
+
+/// The button under the pointer, with [`ARROW`] added on a split button's
+/// arrow.
 unsafe fn button_at(st: &State, lparam: LPARAM) -> Option<usize> {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let count = st.content.buttons.len();
-    (0..count).find(|&i| {
+    let i = (0..count).find(|&i| {
         let rc = button_rect(i, count);
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
-    })
+    })?;
+    let arrow = st.content.split == Some(i) && x >= button_rect(i, count).right - ARROW_W;
+    Some(if arrow { i | ARROW } else { i })
 }
 
 unsafe extern "system" fn dim_wndproc(

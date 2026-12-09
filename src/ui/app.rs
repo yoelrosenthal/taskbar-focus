@@ -78,6 +78,8 @@ const ID_LOCK_END: usize = 1013;
 /// disabled, because Windows would then grey out the app icon beside it, and
 /// choosing it does nothing.
 const ID_HEADING: usize = 1014;
+/// Postponing by a chosen number of minutes: this plus the minutes.
+const ID_LOCK_POSTPONE_BY: usize = 1100;
 const ID_PRESET_BASE: usize = 2000;
 
 /// How long a due lock waits for a menu or dialog to close before it happens
@@ -590,6 +592,10 @@ impl App {
             }
             LockCard::Lock(card) => {
                 let day = Some(card.day);
+                if index & lock_card::ARROW != 0 {
+                    let at = lock_card::arrow_point(hwnd, index & !lock_card::ARROW);
+                    return self.postpone_by_choice(at, card.postpone_minutes, day);
+                }
                 match card.actions.get(index) {
                     Some(Action::Dismiss) => self.orch.dismiss_lock_card(&card),
                     _ if crate::ui::confirm::is_open() => return,
@@ -603,10 +609,48 @@ impl App {
         self.sync_lock_card();
     }
 
+    /// Offer every postponement length in a menu at `at`, and postpone by the
+    /// one chosen.
+    fn postpone_by_choice(
+        &mut self,
+        at: windows::Win32::Foundation::POINT,
+        longest: i64,
+        day: Option<Day>,
+    ) {
+        if crate::ui::confirm::is_open() {
+            return;
+        }
+        let chosen = unsafe {
+            let Ok(menu) = postpone_menu(longest) else {
+                return;
+            };
+            let _ = SetForegroundWindow(self.hwnd);
+            self.menu_open = true;
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                at.x,
+                at.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            self.menu_open = false;
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            id.0 as usize
+        };
+        if chosen > ID_LOCK_POSTPONE_BY {
+            let minutes = (chosen - ID_LOCK_POSTPONE_BY) as i64;
+            let events = self.orch.postpone_lock(day, Some(minutes));
+            self.apply_events(events);
+        }
+    }
+
     /// Carry out a PC lock action from the menu or a card, on the lock it showed.
     fn run_lock_action(&mut self, id: usize, day: Option<Day>) {
         let events = match id {
-            ID_LOCK_POSTPONE => self.orch.postpone_lock(day),
+            ID_LOCK_POSTPONE => self.orch.postpone_lock(day, None),
             ID_LOCK_SKIP if !self.confirm_skip_lock() => return,
             ID_LOCK_SKIP => self.orch.skip_lock(day),
             ID_LOCK_SKIP_LATE => self.orch.skip_late_lock(),
@@ -709,18 +753,23 @@ impl App {
                     when(cutoff)
                 );
                 lines.line(info, 0, &text, glyph::LOCK, None);
-                let flags = if left > 0 {
-                    MF_STRING
-                } else {
-                    MF_STRING | MF_GRAYED
-                };
-                lines.line(
-                    flags,
-                    ID_LOCK_POSTPONE,
-                    &format!("Postpone {postpone_minutes} min ({left} left)"),
-                    glyph::POSTPONE,
-                    letter(&keys.menu.postpone_lock),
-                );
+                let label = format!("Postpone lock ({left} left)");
+                match postpone_menu(postpone_minutes) {
+                    Ok(sub) if left > 0 => lines.line(
+                        MF_POPUP,
+                        sub.0 as usize,
+                        &label,
+                        glyph::POSTPONE,
+                        letter(&keys.menu.postpone_lock),
+                    ),
+                    _ => lines.line(
+                        MF_STRING | MF_GRAYED,
+                        ID_LOCK_POSTPONE,
+                        &label,
+                        glyph::POSTPONE,
+                        None,
+                    ),
+                }
                 let skip = match today {
                     true => "Skip today's lock".to_string(),
                     false => format!("Skip the {} lock", when(lock)),
@@ -1205,6 +1254,11 @@ impl App {
             ID_LOCK_POSTPONE | ID_LOCK_SKIP | ID_LOCK_SKIP_LATE | ID_LOCK_END => {
                 self.run_lock_action(id, self.menu_lock_day)
             }
+            n if n > ID_LOCK_POSTPONE_BY && n < ID_PRESET_BASE => {
+                let minutes = (n - ID_LOCK_POSTPONE_BY) as i64;
+                let events = self.orch.postpone_lock(self.menu_lock_day, Some(minutes));
+                self.apply_events(events);
+            }
             n if n >= ID_PRESET_BASE => {
                 let i = n - ID_PRESET_BASE;
                 if let Some(p) = self.orch.config.presets.get(i) {
@@ -1489,6 +1543,23 @@ impl MenuLines {
         let menu = self.menu.0 as isize;
         self.keys.iter().map(|&(k, p)| (menu, k, p)).collect()
     }
+}
+
+/// A menu of every length a lock can be postponed by, the longest in bold.
+/// Each line's id is [`ID_LOCK_POSTPONE_BY`] plus its minutes.
+unsafe fn postpone_menu(longest: i64) -> windows::core::Result<HMENU> {
+    let menu = CreatePopupMenu()?;
+    let lengths = crate::lock::settings::postpone_lengths(longest);
+    for &minutes in &lengths {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_LOCK_POSTPONE_BY + minutes as usize,
+            wide(&format!("{minutes} min")).as_pcwstr(),
+        );
+    }
+    let _ = SetMenuDefaultItem(menu, (lengths.len() - 1) as u32, 1);
+    Ok(menu)
 }
 
 /// `text` as a menu shows it, without an `&` turning the next letter into

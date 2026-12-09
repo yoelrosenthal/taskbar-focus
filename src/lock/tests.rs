@@ -139,8 +139,11 @@ fn postponing_moves_the_cutoff_and_may_cross_midnight() {
     s.max_postponements = 1;
     let mut pc = Pc::new(&s);
     pc.run_to(at(MONDAY, 22, 55));
-    assert!(pc.engine.postpone(None, pc.now, &Utc));
-    assert!(!pc.engine.postpone(None, pc.now, &Utc), "only one allowed");
+    assert!(pc.engine.postpone(None, None, pc.now, &Utc));
+    assert!(
+        !pc.engine.postpone(None, None, pc.now, &Utc),
+        "only one allowed"
+    );
     assert!(pc.run_to(at(MONDAY, 23, 45)).is_empty());
     assert!(
         pc.engine.skip(None, pc.now, &Utc),
@@ -236,35 +239,40 @@ fn the_short_countdown_of_a_late_return_survives_sleep_and_restarts() {
 }
 
 #[test]
-fn restarting_in_a_locked_period_gives_one_warning() {
+fn a_short_postponement_counts_and_does_not_warn_again_at_once() {
+    let mut pc = Pc::new(&settings(false));
+    pc.run_to(at(MONDAY, 17, 12));
+    assert_eq!(pc.card(), Some(CardKind::Cutoff { passed: false }));
+    assert!(
+        !pc.engine.postpone(None, Some(7), pc.now, &Utc),
+        "not a 5-minute step"
+    );
+    assert!(pc.engine.postpone(None, Some(5), pc.now, &Utc));
+    assert_eq!(pc.card(), None);
+    assert!(pc.engine.postpone(None, Some(30), pc.now, &Utc));
+    assert!(
+        !pc.engine.postpone(None, Some(5), pc.now, &Utc),
+        "both used"
+    );
+    assert!(pc.run_to(at(MONDAY, 18, 19)).is_empty());
+    assert!(pc.run_to(at(MONDAY, 18, 20)).contains(&Effect::Lock));
+}
+
+#[test]
+fn restarting_in_a_locked_period_relocks_after_the_delay() {
     let s = settings(true);
     let mut pc = Pc::new(&s);
     pc.run_to(at(MONDAY, 17, 45));
     pc.set_lock(LockState::Locked);
     pc.session.lock = LockState::Unlocked;
     pc.reopen(at(MONDAY, 17, 50), &s);
-    assert_eq!(pc.card(), Some(CardKind::Startup));
-    pc.reopen(at(MONDAY, 17, 52), &s);
-    assert!(pc.run_to(at(MONDAY, 17, 52) + 1000).is_empty());
     assert_eq!(pc.card(), Some(CardKind::Relock));
     let soon = pc.now.wall + 11_000;
     assert!(pc.run_to(soon).contains(&Effect::Lock));
 
     pc.set_lock(LockState::Locked);
     pc.session.lock = LockState::Unlocked;
-    pc.reopen(at(MONDAY, 17, 59) + 30_000, &s);
-    assert!(pc.run_to(at(MONDAY, 18, 30)).contains(&Effect::Lock));
-}
-
-#[test]
-fn too_little_left_at_the_first_restart_means_no_lock() {
-    let s = settings(true);
-    let mut pc = Pc::new(&s);
-    pc.run_to(at(MONDAY, 17, 45));
-    pc.set_lock(LockState::Locked);
-    pc.session.lock = LockState::Unlocked;
-    pc.reopen(at(MONDAY, 17, 59) + 30_000, &s);
-    assert_eq!(pc.card(), None);
+    pc.reopen(at(MONDAY, 17, 59) + 55_000, &s);
     assert!(pc.run_to(at(MONDAY, 18, 30)).is_empty());
 }
 

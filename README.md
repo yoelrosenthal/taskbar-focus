@@ -68,7 +68,9 @@ Pick the days and times in **Settings → PC lock**.
 ![PC lock settings with a 5:45 PM lock on weekdays](docs/images/settings-lock.png)
 
 You get a warning before the lock, and can postpone it or skip today until the
-cutoff, 30 minutes before. After the lock, unlocking within 15 minutes locks the
+cutoff, 30 minutes before. **Postpone** adds 30 minutes, and its arrow offers
+shorter postponements in 5-minute steps; each one counts toward the two allowed
+per day. After the lock, unlocking within 15 minutes locks the
 PC again. On a **Strict** day you also can't exit the app or end the locked
 period early. Signing out, shutting down and your password always work.
 

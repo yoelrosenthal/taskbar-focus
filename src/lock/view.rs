@@ -1,6 +1,6 @@
 //! What the user should currently see: the card on screen and the tray line.
 
-use super::occurrence::{Countdown, Occurrence};
+use super::occurrence::Occurrence;
 use super::settings::{weekday, Day, MINUTE};
 use super::{Enforcer, Engine, Moment, Session, Zone};
 
@@ -21,8 +21,6 @@ pub enum CardKind {
     Upcoming,
     /// Returned after the lock time.
     Late,
-    /// The app started during a locked period.
-    Startup,
     /// Unlocked during a locked period.
     Relock,
     /// Windows did not lock.
@@ -92,9 +90,7 @@ impl Engine {
         let cutoff = card.cutoff;
         match card.kind {
             CardKind::Failed => self.failure_dismissed = true,
-            CardKind::Late | CardKind::Startup | CardKind::Relock => {
-                self.countdown_dismissed = true
-            }
+            CardKind::Late | CardKind::Relock => self.countdown_dismissed = true,
             CardKind::Cutoff { .. } => {
                 self.change_day(card.day, |o| o.cutoff_dismissed = Some(cutoff))
             }
@@ -121,10 +117,6 @@ impl Engine {
             .max_by_key(|(_, p)| p.left.remaining)?;
         let (kind, ms) = match self.enforcer {
             Enforcer::Relock { until } => (CardKind::Relock, Some(until - now.awake)),
-            Enforcer::Startup => {
-                let warning = period.startup.filter(Countdown::running)?;
-                (CardKind::Startup, Some(warning.remaining))
-            }
             Enforcer::Retry { .. } | Enforcer::Attempting { .. } if self.failure_reported => {
                 (CardKind::Failed, None)
             }

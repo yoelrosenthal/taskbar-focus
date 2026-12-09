@@ -3,7 +3,7 @@
 
 use super::{Orchestrator, UiEvent};
 use crate::config::Config;
-use crate::lock::settings::Day;
+use crate::lock::settings::{postpone_lengths, Day};
 use crate::lock::store::Loaded;
 use crate::lock::{Card, Effect, Engine, LockState, Saved, Session, Status};
 use crate::os::localtime::{format_when, Local};
@@ -212,10 +212,26 @@ impl Orchestrator {
             .apply_settings(&self.config.lock, moment(), &Local)
     }
 
-    /// Postpone the coming lock, or only the one the user was shown.
-    pub fn postpone_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
-        if !self.lock.engine.postpone(day, moment(), &Local) {
-            return vec![notice("Lock not postponed", &self.why_not_adjustable())];
+    /// Postpone the coming lock, or only the one the user was shown, by
+    /// `minutes` or by the longest postponement.
+    pub fn postpone_lock(&mut self, day: Option<Day>, minutes: Option<i64>) -> Vec<UiEvent> {
+        if !self.lock.engine.postpone(day, minutes, moment(), &Local) {
+            let why = match (self.lock_status(), minutes) {
+                (
+                    Status::Open {
+                        left,
+                        postpone_minutes,
+                        ..
+                    },
+                    Some(m),
+                ) if left > 0 && !postpone_lengths(postpone_minutes).contains(&m) => {
+                    format!(
+                        "It can be postponed by 5, 10, ... up to {postpone_minutes} min, not {m}."
+                    )
+                }
+                _ => self.why_not_adjustable(),
+            };
+            return vec![notice("Lock not postponed", &why)];
         }
         crate::audit::log("lock: postponed");
         self.after_lock_change()

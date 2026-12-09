@@ -20,9 +20,9 @@ and only before a cutoff (30 minutes before the lock by default).
 | # | Decision |
 | --- | --- |
 | Schedule | Each weekday has its own on/off, lock time and strict switch. Prefilled 5:45 PM, every day off |
-| Shared settings | Cutoff 30 min; warning 10 min before the cutoff; warning 1 min before the lock; postponement 30 min, at most 2 per day; locked period 15 min; return window 30 min; relock delay 10 s. All configurable |
+| Shared settings | Cutoff 30 min; warning 10 min before the cutoff; warning 1 min before the lock; longest postponement 30 min, at most 2 per day; locked period 15 min; return window 30 min; relock delay 10 s. All configurable |
 | Cutoff | Postpone and Skip are unavailable after it, on normal and strict days, except the late-return skip below. It moves with a postponed lock |
-| Postponement | Adds its length to the lock time. Crossing midnight still belongs to the original day |
+| Postponement | Any length from 5 min up to the longest postponement, in 5-minute steps, and the longest itself; the longest is the default. Every postponement counts toward the daily maximum, whatever its length. Adds the chosen length to the lock time. Crossing midnight still belongs to the original day |
 | Skip | Cancels one day's lock before the cutoff. Asks for confirmation on a strict day |
 | Strict lock | After the cutoff, Exit and `--quit` are refused and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
 | Normal day | Settings and Exit keep working after the cutoff |
@@ -30,14 +30,14 @@ and only before a cutoff (30 minutes before the lock by default).
 | Do Not Disturb | Released by the lock; resuming focus turns it back on |
 | Locked period | 0 to 120 min, shared by all days; 0 locks once. It ends at a fixed time and keeps counting while asleep or off |
 | Early unlock | Shows "Locked until ..." for the relock delay, then locks again |
-| Start during a locked period | One 1-minute warning per locked period, then lock again (Q30). Nothing is shown or locked if the period ends within that minute. A later start keeps the first deadline; once it has passed, the early-unlock card is shown for the relock delay, then the PC locks. Decided by Opus and Fable for the maintainer |
+| Start during a locked period | Treated as an early unlock: "Locked until ..." for the relock delay, then lock again (Q30, decided by the maintainer, replacing the 1-minute warning first released). Nothing is locked if the period ends within the delay. Each start gives the delay afresh, so restarting the app repeatedly postpones the relock by the delay each time |
 | Time format | Shown in the Windows format; `5:45 PM` and `17:45` are both accepted (Q28) |
 | Emergency exit | Normal day: an **End locked period** button with confirmation. Strict day: none |
 | Asleep, off or app closed | Back within the return window: 1-minute warning, lock, full locked period from then. On a normal day that warning offers **Skip today**; a strict day still locks (Q27). Showing that warning does not extend the window: back after both the window and the warning's deadline, the lock is missed on every day. Back inside the window but after the deadline: a card for the relock delay, with **Skip today** on normal days, then lock (decided by Opus and Fable for the maintainer). Later: skip to the next lock. Already locked at lock time: the period starts at the lock time |
 | Persistence | Postponements, skip, passed cutoff and locked period survive an app restart and a clock change |
 | Lock failure | Overlay, `activity.log` entry, retry every 30 s until the locked period ends, or for one minute when it is 0 |
-| Warnings | Centre overlay, so Do Not Disturb cannot hide them. Before the cutoff: **Postpone 30 min** and **Dismiss**. Before the lock: **Dismiss** only, apart from the late-return skip. Neither pauses the timer |
-| Controls | New **PC lock** settings page; tray line with the next lock, **Postpone** and **Skip**; `--postpone-lock`; no hotkey |
+| Warnings | Centre overlay, so Do Not Disturb cannot hide them. Before the cutoff: **Postpone 30 min**, with a drop-down of the shorter lengths, and **Dismiss**. Before the lock: **Dismiss** only, apart from the late-return skip. Neither pauses the timer |
+| Controls | New **PC lock** settings page; tray line with the next lock, **Postpone** and **Skip**; `--postpone-lock [MINUTES]`, defaulting to the longest and refusing a length not offered; no hotkey |
 | Autostart | "Start with Windows" checkbox, off by default |
 | Delivery | Icon is a separate pull request (`release:patch`); this is `release:minor` |
 
@@ -78,7 +78,7 @@ current time; output is effects. It never calls Windows.
   identified by the session's saved logon time, because a lower tick count alone
   misses some reboots. After a new sign-in, or when the logon time cannot
   be read, it is the smaller of the checkpoint and the saved end.
-- The late-return and startup warnings last a fixed 60 s, separate from the
+- The late-return warning lasts a fixed 60 s, separate from the
   configurable warning before the lock. Their deadlines are saved, so restarting
   does not renew them. A countdown still ahead of its deadline continues, even
   past the end of the return window.
@@ -152,14 +152,20 @@ switch is never touched; the README says it can still stop the app from starting
   persisted until the timer starts or resumes and is restored before startup can
   engage DND.
 - Lock overlays use their own window slot and a generalised card with up to two
-  buttons. Countdown cards (early unlock, startup, late return) have no dimmed
+  buttons. Countdown cards (early unlock, late return) have no dimmed
   area, because it would block every click during the countdown, and always
   have **Dismiss**, which closes the card without stopping the countdown. Unlike alerts, a click on the dimmed area does not close them, and
   they stay until dismissed or no longer relevant.
 - The cutoff warning repeats before a moved cutoff while a postponement remains.
   It offers **Postpone** only then, and drops it once the cutoff passes while
-  still showing the lock time.
-- The early-unlock and startup cards count down and carry **End locked period** on
+  still showing the lock time. If a short postponement leaves the new cutoff
+  inside the warning, the warning does not reopen at once.
+- **Postpone** is a split button: the main part postpones by the longest
+  postponement, and its arrow opens a menu of 5, 10, ... up to the longest, in
+  bold. A popup menu rather than a combo box, because the card never takes
+  focus. A longest postponement that is not a multiple of 5 is offered after
+  the 5-minute steps below it, so existing settings keep working unchanged.
+- The early-unlock card counts down and carries **End locked period** on
   normal days. While its confirmation is open the card is hidden and that
   countdown is paused in the engine, not only on screen.
 - When locked periods overlap, "Locked until ..." shows the latest end, and **End
@@ -187,7 +193,8 @@ switch is never touched; the README says it can still stop the app from starting
   Input accepts 24-hour and 12-hour forms with the locale's separator and markers
   as well as `:` and AM/PM.
 - Tray line by state: hidden with no lock enabled; lock time and cutoff, with
-  **Postpone** and postponements left (disabled at 0), and **Skip today**; lock time
+  a **Postpone lock** submenu of the same lengths and the postponements left
+  (disabled at 0), and **Skip today**; lock time
   with "cutoff passed"; "next ..." when no lock remains today; "skipped, next ...";
   "locked until ...", with **End locked period** when it is allowed. During a
   normal-day late-return warning it offers **Skip today**.

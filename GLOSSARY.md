@@ -33,7 +33,7 @@ _Avoid_: Commitment mode, hard lock
 
 **Lock warning**:
 A notice that something is approaching: a cutoff, a lock time, or the lock that
-follows a late return or a start during a locked period.
+follows a late return.
 _Avoid_: Reminder, alert
 
 **Skip**:

@@ -17,8 +17,9 @@ pub enum Command {
     Toggle,
     Skip,
     Preset(String),
-    /// Postpone today's PC lock.
-    PostponeLock,
+    /// Postpone today's PC lock by these minutes, or by the longest
+    /// postponement.
+    PostponeLock(Option<i64>),
     Quit,
     Help,
     Version,
@@ -42,7 +43,8 @@ impl Command {
             Command::Toggle => "toggle".into(),
             Command::Skip => "skip".into(),
             Command::Preset(n) => format!("preset:{n}"),
-            Command::PostponeLock => "postpone-lock".into(),
+            Command::PostponeLock(None) => "postpone-lock".into(),
+            Command::PostponeLock(Some(m)) => format!("postpone-lock:{m}"),
             Command::Quit => "quit".into(),
             Command::Help => "help".into(),
             Command::Version => "version".into(),
@@ -60,12 +62,15 @@ impl Command {
             "resume" => Command::Resume,
             "toggle" => Command::Toggle,
             "skip" => Command::Skip,
-            "postpone-lock" => Command::PostponeLock,
+            "postpone-lock" => Command::PostponeLock(None),
             "quit" => Command::Quit,
             "help" => Command::Help,
             "version" => Command::Version,
             "explain" => Command::Explain,
-            other => Command::Preset(other.strip_prefix("preset:")?.to_string()),
+            other => match other.strip_prefix("postpone-lock:") {
+                Some(m) => Command::PostponeLock(Some(m.parse().ok()?)),
+                None => Command::Preset(other.strip_prefix("preset:")?.to_string()),
+            },
         })
     }
 
@@ -99,7 +104,10 @@ COMMANDS:
     --toggle            Start, pause or resume, depending on state
     --skip              End the current interval and move to the next
     --preset <NAME>     Switch to a named preset, e.g. --preset "Deep Work 90/15"
-    --postpone-lock     Postpone the next PC lock, before its cutoff
+    --postpone-lock [MINUTES]
+                        Postpone the next PC lock, before its cutoff. MINUTES is
+                        5, 10, ... up to the longest postponement, which is the
+                        default
     --quit              Exit the running instance. Refused after the cutoff of a
                         strict lock, until its locked period ends
     --explain           Report exactly what this program does to your system,
@@ -129,7 +137,18 @@ where
         "--resume" => Command::Resume,
         "--toggle" => Command::Toggle,
         "--skip" | "--next" => Command::Skip,
-        "--postpone-lock" => Command::PostponeLock,
+        "--postpone-lock" => match it.next() {
+            None => Command::PostponeLock(None),
+            Some(m) => match m.as_ref().trim().parse::<i64>() {
+                Ok(m) if m > 0 => Command::PostponeLock(Some(m)),
+                _ => {
+                    return Err(ParseError(format!(
+                        "--postpone-lock takes a number of minutes, not `{}`",
+                        m.as_ref()
+                    )))
+                }
+            },
+        },
         "--quit" | "--exit" => Command::Quit,
         "-h" | "--help" | "/?" => Command::Help,
         "-V" | "--version" => Command::Version,
@@ -175,7 +194,8 @@ mod tests {
             Command::Toggle,
             Command::Skip,
             Command::Preset("Deep Work 90/15".into()),
-            Command::PostponeLock,
+            Command::PostponeLock(None),
+            Command::PostponeLock(Some(15)),
             Command::Quit,
             Command::Help,
             Command::Version,
