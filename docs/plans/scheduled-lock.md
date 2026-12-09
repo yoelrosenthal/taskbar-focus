@@ -24,7 +24,7 @@ and only before a cutoff (30 minutes before the lock by default).
 | Cutoff | Postpone and Skip are unavailable after it, on normal and strict days, except the late-return skip below. It moves with a postponed lock |
 | Postponement | Any length from 5 min up to the longest postponement, in 5-minute steps, and the longest itself; the longest is the default. Every postponement counts toward the daily maximum, whatever its length. Adds the chosen length to the lock time. Crossing midnight still belongs to the original day |
 | Skip | Cancels one day's lock before the cutoff. Asks for confirmation on a strict day |
-| Strict lock | After the cutoff, Exit and `--quit` are refused and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
+| Strict lock | After the cutoff, Exit and `--quit` are refused, the timer window cannot be hidden and is shown again if it was, and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
 | Normal day | Settings and Exit keep working after the cutoff |
 | Focus session | The lock pauses a running timer. It stays paused until resumed by hand |
 | Do Not Disturb | Released by the lock; resuming focus turns it back on |
@@ -39,6 +39,10 @@ and only before a cutoff (30 minutes before the lock by default).
 | Warnings | Centre overlay, so Do Not Disturb cannot hide them. Before the cutoff: **Postpone 30 min**, with a drop-down of the shorter lengths, and **Dismiss**. Before the lock: **Dismiss** only, apart from the late-return skip. Neither pauses the timer |
 | Controls | New **PC lock** settings page; tray line with the next lock, **Postpone** and **Skip**; `--postpone-lock [MINUTES]`, defaulting to the longest and refusing a length not offered; no hotkey |
 | Autostart | "Start with Windows" checkbox, off by default |
+| Timer window | On a lock day a chip beside the clock shows the lock, changing only at the warning steps: a quiet outline with the lock time ("5:45", or "at 17:45" on a 24-hour clock), filling as a day bar over the last 2 hours; an amber outline "Cutoff 10m" from the cutoff warning; solid amber "24m", minutes to the lock, after the cutoff; in the last minute, and during a late-return warning, the window turns amber with the lock countdown as the big number and the timer small ("Focus 22:49"), without the chip; "Until 6:00" with the relock countdown after an early unlock. "Lock 6:15" or "Skipped" shows for 4 s after a change. Strict days draw the padlock filled. When the chip needs room, the app icon is left out first, then the clock shrinks from 0.52 of the free width towards 0.40, only as far as needed; room is measured for the widest text the step can show, so nothing shifts as the numbers count down. A label that still does not fit is cut down: phase name, then the longer text, then the padlock alone |
+| Hover card | Resting the pointer on the timer window for half a second, while the chip shows, opens a card above it (below when there is no room): the lock time, minutes left, the cutoff, postponements left, a timeline, and before the cutoff **Postpone** (with the same drop-down) and **Skip today**; during a late-return warning on a normal day, **Skip today**; in a locked period on a normal day, **End locked period**. It never takes focus, closes once the pointer has left it and the window, and every action is also in the tray menu |
+| Menu lines | The tray and right-click menu start with one greyed line in the chip's words: "Lock at 5:45 PM (cutoff 5:15 PM)", "Cutoff in 10 min (5:15 PM)", "Locks in 24 min (5:45 PM)", "Locked until 6:00 PM", "Next lock: Thu 5:45 PM". The lock's actions stay in their own section further down |
+| Last seconds | In the last 10 s before the app locks the PC, including the relock countdown, a click-through dark layer fades in on every monitor, under the card and the timer window. The lock never waits for it, and a failure to show it is logged once |
 | Delivery | Icon is a separate pull request (`release:patch`); this is `release:minor` |
 
 ## 3. Design
@@ -227,7 +231,8 @@ Windows** before uninstalling.
   and Task Manager on a strict day, DND release from paused focus, lock failure,
   a Scoop update, and that the logon time is stable across lock, unlock and
   reconnection.
-- Screenshots of the PC lock page, tray menu and each overlay from the maintainer.
+- Screenshots of the PC lock page, tray menu, each overlay, the timer window at
+  each chip step and size, the hover card and the dark layer from the maintainer.
 
 ## 6. Known limits
 

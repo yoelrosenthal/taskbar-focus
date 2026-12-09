@@ -73,7 +73,84 @@ pub enum Status {
     },
 }
 
+/// What the timer window shows about the coming or current lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glance {
+    /// Before the cutoff warning. `lock` is in Unix ms.
+    Ahead { lock: i64, strict: bool },
+    /// From the cutoff warning until the cutoff.
+    Cutoff {
+        lock: i64,
+        cutoff: i64,
+        strict: bool,
+    },
+    /// After the cutoff, until the last minute.
+    Fixed { lock: i64, strict: bool },
+    /// The last minute before a lock, or a late return: ms until the PC locks.
+    Countdown { ms: i64 },
+    /// Unlocked early: the end of the locked period, and ms until it locks
+    /// again.
+    Relock { end: i64, ms: i64 },
+    /// In the locked period with nothing counting down.
+    Locked { end: i64, strict: bool },
+}
+
+/// How long before a lock the timer window counts down in seconds.
+const LAST_MINUTE: i64 = MINUTE;
+
 impl Engine {
+    /// What the timer window should show about locks. Changes nothing.
+    pub fn glance(&self, now: Moment, zone: &dyn Zone) -> Option<Glance> {
+        let all = &self.saved.occurrences;
+        let active = || all.iter().filter(|o| o.active());
+        if let Some(left) = active()
+            .filter_map(|o| o.period.as_ref())
+            .map(|p| p.left.remaining)
+            .max()
+        {
+            let end = now.wall + left;
+            return Some(match self.enforcer {
+                Enforcer::Relock { until } if self.held.is_none() => Glance::Relock {
+                    end,
+                    ms: until - now.awake,
+                },
+                _ => Glance::Locked {
+                    end,
+                    strict: active().any(|o| o.rules.day.strict),
+                },
+            });
+        }
+        if let Some(o) = all.iter().find(|o| o.warning_of_late_return()) {
+            let ms = match o.late_short {
+                Some(short) => short.remaining,
+                None => o.late.map_or(0, |d| d.remaining),
+            };
+            return Some(Glance::Countdown { ms });
+        }
+        let fixed = all
+            .iter()
+            .filter(|o| o.pending() && o.fixed.is_some() && !o.missed(now, zone))
+            .min_by_key(|o| o.remaining(now, zone));
+        let o = match fixed {
+            Some(o) => o,
+            None => &all[self.adjustable(now, zone)?],
+        };
+        let left = o.remaining(now, zone);
+        let lock = now.wall + left;
+        let strict = o.rules.day.strict;
+        let cutoff = o.cutoff_instant(zone);
+        Some(match () {
+            _ if left <= LAST_MINUTE => Glance::Countdown { ms: left.max(0) },
+            _ if o.fixed.is_some() => Glance::Fixed { lock, strict },
+            _ if cutoff - now.wall <= o.rules.warn_before_cutoff => Glance::Cutoff {
+                lock,
+                cutoff,
+                strict,
+            },
+            _ => Glance::Ahead { lock, strict },
+        })
+    }
+
     /// The card that should be on screen, the most urgent first.
     pub fn card(&mut self, now: Moment, session: Session, zone: &dyn Zone) -> Option<Card> {
         if !session.present() || self.held.is_some() {

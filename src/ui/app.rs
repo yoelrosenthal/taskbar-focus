@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::cli::Command;
 use crate::config::Config;
 use crate::lock::settings::Day;
-use crate::lock::{Action, Card, Status};
+use crate::lock::{Action, Card, Glance, Status};
 use crate::orchestrator::{Orchestrator, UiEvent};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::localtime::format_when;
@@ -161,6 +161,27 @@ pub struct App {
     lock_card: Option<(HWND, LockCard)>,
     /// Messages about PC locks not yet dismissed, oldest first.
     notices: std::collections::VecDeque<(String, String)>,
+    /// The dark layers over each monitor just before a lock.
+    lock_dim: Vec<HWND>,
+    /// The card open over the timer window, and what its buttons do.
+    lock_hover: Option<(HWND, Hover)>,
+}
+
+/// What the hover card's buttons act on.
+#[derive(Clone, PartialEq)]
+struct Hover {
+    actions: Vec<HoverAction>,
+    day: Option<Day>,
+    longest_postponement: i64,
+}
+
+/// A button on the hover card.
+#[derive(Clone, Copy, PartialEq)]
+enum HoverAction {
+    Postpone,
+    Skip,
+    SkipLate,
+    End,
 }
 
 /// What the PC lock card on screen stands for.
@@ -273,6 +294,8 @@ pub fn run(
             lock_due: None,
             lock_card: None,
             notices: Default::default(),
+            lock_dim: Vec::new(),
+            lock_hover: None,
         });
 
         app.orch.set_lock_reports(registered);
@@ -349,9 +372,11 @@ impl App {
         }
     }
 
-    /// Create or destroy the compact timer window to match settings.
+    /// Create or destroy the compact timer window to match settings. While a
+    /// strict lock is in force the window is shown whatever the setting says,
+    /// and the setting itself is left alone.
     fn sync_mini_window(&mut self) {
-        let want = self.orch.config.display.mini_window;
+        let want = self.orch.config.display.mini_window || self.orch.strict_in_force();
         let topmost = self.orch.config.display.always_on_top;
         match (want, self.mini_hwnd) {
             (true, None) => {
@@ -400,8 +425,12 @@ impl App {
     }
 
     /// Closing it switches the setting off, rather than leaving a checkbox
-    /// insisting the window is shown when it plainly is not.
+    /// insisting the window is shown when it plainly is not. Refused while a
+    /// strict lock is in force.
     pub fn mini_closed_by_user(&mut self) {
+        if let Some(refusal) = self.orch.hide_refusal() {
+            return self.apply_events(vec![refusal]);
+        }
         self.mini_geometry_changed();
         self.orch.config.display.mini_window = false;
         let _ = self.orch.config.save();
@@ -503,6 +532,12 @@ impl App {
             self.show_alert(&title, &body, event);
         }
         self.sync_lock_card();
+        self.sync_lock_dim();
+        self.sync_lock_hover();
+        let wanted = self.orch.config.display.mini_window || self.orch.strict_in_force();
+        if self.mini_hwnd.is_some() != wanted {
+            self.sync_mini_window();
+        }
         self.refresh();
         self.orch.ui_events_applied(notification_sent);
     }
@@ -578,6 +613,225 @@ impl App {
                     self.lock_card = shown.map(|hwnd| (hwnd, wanted));
                 }
             }
+        }
+    }
+
+    /// Fade the screens out over the last seconds before a lock, keeping the
+    /// card and the timer window above the layer.
+    fn sync_lock_dim(&mut self) {
+        match self.orch.lock_due_in() {
+            Some(ms) if ms <= crate::ui::lock_dim::FADE_MS => {
+                let fresh = self.lock_dim.is_empty();
+                crate::ui::lock_dim::show(self.hwnd, &mut self.lock_dim, ms);
+                if fresh {
+                    let above = self.lock_card.as_ref().map(|(h, _)| *h);
+                    for hwnd in above.into_iter().chain(self.mini_hwnd) {
+                        crate::ui::mini::set_topmost(hwnd, true);
+                    }
+                }
+            }
+            _ if self.lock_dim.is_empty() => {}
+            _ => {
+                crate::ui::lock_dim::hide(&mut self.lock_dim);
+                if let Some(mini) = self.mini_hwnd {
+                    crate::ui::mini::set_topmost(mini, self.orch.config.display.always_on_top);
+                }
+            }
+        }
+    }
+
+    /// The pointer rested on the timer window: open the lock's card over it.
+    pub fn mini_hovered(&mut self) {
+        let (Some(mini), None) = (self.mini_hwnd, &self.lock_hover) else {
+            return;
+        };
+        if self.orch.lock_glance().is_none() || crate::ui::confirm::is_open() {
+            return;
+        }
+        if let Some((content, hover)) = self.hover_content() {
+            if let Some(hwnd) = crate::ui::lock_hover::show(self.hwnd, mini, content) {
+                self.lock_hover = Some((hwnd, hover));
+            }
+        }
+    }
+
+    /// Keep an open hover card up to date, and close it once there is no lock
+    /// to show.
+    fn sync_lock_hover(&mut self) {
+        let Some((hwnd, _)) = self.lock_hover.take() else {
+            return;
+        };
+        match self.hover_content() {
+            Some((content, hover)) if self.orch.lock_glance().is_some() => {
+                crate::ui::lock_hover::update(hwnd, content);
+                self.lock_hover = Some((hwnd, hover));
+            }
+            _ => crate::ui::lock_hover::close(hwnd),
+        }
+    }
+
+    /// What the hover card says about the lock, and what its buttons do.
+    fn hover_content(&self) -> Option<(crate::ui::lock_hover::Content, Hover)> {
+        use crate::os::localtime::format_bare;
+        use crate::ui::lock_hover::{Content, Mark, Timeline};
+        let now = crate::os::lock::moment().wall;
+        let when = |at: i64| format_when(at, now);
+        let locked = self.orch.config.lock.locked_minutes * 60_000;
+        let glance = self.orch.lock_glance();
+        let mark = |at: i64, word: &str| Mark {
+            at,
+            label: format!("{word} {}", format_bare(at)),
+        };
+        let ahead = |cutoff: Option<i64>, lock: i64| {
+            let mut marks: Vec<Mark> = cutoff.into_iter().map(|c| mark(c, "Cutoff")).collect();
+            marks.push(mark(lock, "Lock"));
+            if locked > 0 {
+                marks.push(mark(lock + locked, "Until"));
+            }
+            Timeline {
+                start: now.min(lock - 2 * 60 * 60_000),
+                end: lock + locked.max(5 * 60_000),
+                now,
+                marks,
+            }
+        };
+        let mut hover = Hover {
+            actions: Vec::new(),
+            day: None,
+            longest_postponement: 0,
+        };
+        let mut buttons = Vec::new();
+        let mut split = None;
+        let (title, detail, timeline, urgent) = match self.orch.lock_status() {
+            Status::Open {
+                day,
+                lock,
+                cutoff,
+                left,
+                today,
+                postpone_minutes,
+                ..
+            } => {
+                hover.day = Some(day);
+                hover.longest_postponement = postpone_minutes;
+                if left > 0 {
+                    if crate::lock::settings::postpone_lengths(postpone_minutes).len() > 1 {
+                        split = Some(buttons.len());
+                    }
+                    buttons.push(format!("Postpone {postpone_minutes} min"));
+                    hover.actions.push(HoverAction::Postpone);
+                }
+                buttons.push(match today {
+                    true => "Skip today".into(),
+                    false => format!("Skip the {} lock", when(lock)),
+                });
+                hover.actions.push(HoverAction::Skip);
+                let cutoff_soon = matches!(glance, Some(Glance::Cutoff { .. }));
+                let cutoff_text = match cutoff_soon {
+                    true => format!("cutoff in {}", span(cutoff - now)),
+                    false => format!("cutoff {}", when(cutoff)),
+                };
+                let detail = format!(
+                    "In {}, {cutoff_text}, {left} {} left",
+                    span(lock - now),
+                    if left == 1 {
+                        "postponement"
+                    } else {
+                        "postponements"
+                    }
+                );
+                let title = format!("PC locks at {}", when(lock));
+                (title, detail, Some(ahead(Some(cutoff), lock)), cutoff_soon)
+            }
+            Status::CutoffPassed { lock } => (
+                format!("PC locks at {}", when(lock)),
+                format!("In {}. The cutoff has passed.", span(lock - now)),
+                Some(ahead(None, lock)),
+                true,
+            ),
+            Status::Late { can_skip } => {
+                if can_skip {
+                    buttons.push("Skip today".into());
+                    hover.actions.push(HoverAction::SkipLate);
+                }
+                let title = match glance {
+                    Some(Glance::Countdown { ms }) => {
+                        format!("PC locks in {} s", (ms + 999) / 1000)
+                    }
+                    _ => "PC locks soon".into(),
+                };
+                (title, "The lock time has passed.".into(), None, true)
+            }
+            Status::LockedUntil { end, can_end } => {
+                if can_end {
+                    buttons.push("End locked period".into());
+                    hover.actions.push(HoverAction::End);
+                }
+                let detail = match glance {
+                    Some(Glance::Relock { ms, .. }) => {
+                        format!("The PC locks again in {} s.", (ms + 999) / 1000)
+                    }
+                    _ => "Unlocking before then locks the PC again.".into(),
+                };
+                let start = end - locked;
+                let timeline = Timeline {
+                    start,
+                    end,
+                    now,
+                    marks: vec![mark(start, "Locked"), mark(end, "Until")],
+                };
+                (
+                    format!("Locked until {}", when(end)),
+                    detail,
+                    Some(timeline),
+                    true,
+                )
+            }
+            Status::Next { lock } => (
+                format!("Next PC lock {}", when(lock)),
+                String::new(),
+                None,
+                false,
+            ),
+            Status::Skipped { .. } | Status::Hidden => return None,
+        };
+        let content = Content {
+            title,
+            detail,
+            timeline,
+            buttons,
+            split,
+            urgent,
+        };
+        Some((content, hover))
+    }
+
+    /// A button on the hover card was clicked.
+    fn lock_hover_clicked(&mut self, index: usize, hwnd: HWND) {
+        use crate::ui::lock_hover::{arrow_point, ARROW};
+        let Some((_, hover)) = self.lock_hover.clone().filter(|(h, _)| *h == hwnd) else {
+            return;
+        };
+        if index & ARROW != 0 {
+            let at = arrow_point(hwnd, index & !ARROW);
+            return self.postpone_by_choice(at, hover.longest_postponement, hover.day);
+        }
+        let id = match hover.actions.get(index) {
+            Some(HoverAction::Postpone) => ID_LOCK_POSTPONE,
+            Some(HoverAction::Skip) => ID_LOCK_SKIP,
+            Some(HoverAction::SkipLate) => ID_LOCK_SKIP_LATE,
+            Some(HoverAction::End) => ID_LOCK_END,
+            None => return,
+        };
+        if !crate::ui::confirm::is_open() {
+            self.run_lock_action(id, hover.day);
+        }
+    }
+
+    /// The hover card closed itself after the pointer left.
+    fn lock_hover_closed(&mut self, hwnd: HWND) {
+        if self.lock_hover.as_ref().is_some_and(|(h, _)| *h == hwnd) {
+            self.lock_hover = None;
         }
     }
 
@@ -722,37 +976,52 @@ impl App {
         }
     }
 
-    /// The tray menu's PC lock lines.
+    /// The greyed line at the top of the menu saying where the PC lock
+    /// stands, in the words the timer window uses.
+    fn lock_info(&self) -> Option<String> {
+        let now = crate::os::lock::moment().wall;
+        let when = |at: i64| format_when(at, now);
+        let minutes = |ms: i64| (ms.max(0) + 59_999) / 60_000;
+        if let Some(Glance::Cutoff { cutoff, .. }) = self.orch.lock_glance() {
+            let left = minutes(cutoff - now);
+            return Some(format!("Cutoff in {left} min ({})", when(cutoff)));
+        }
+        Some(match self.orch.lock_status() {
+            Status::Hidden => return None,
+            Status::Open { lock, cutoff, .. } => {
+                format!("Lock at {} (cutoff {})", when(lock), when(cutoff))
+            }
+            Status::CutoffPassed { lock } => {
+                format!("Locks in {} min ({})", minutes(lock - now), when(lock))
+            }
+            Status::Next { lock } => format!("Next lock: {}", when(lock)),
+            Status::Skipped { next: Some(lock) } => {
+                format!("Lock skipped. Next lock: {}", when(lock))
+            }
+            Status::Skipped { next: None } => "Lock skipped".into(),
+            Status::Late { .. } => "Lock time passed, locking soon".into(),
+            Status::LockedUntil { end, .. } => format!("Locked until {}", when(end)),
+        })
+    }
+
+    /// The menu's PC lock actions, if any are available.
     unsafe fn append_lock_menu(&mut self, lines: &mut MenuLines) {
         self.menu_lock_day = None;
         let now = crate::os::lock::moment().wall;
         let when = |at: i64| format_when(at, now);
         let keys = &self.orch.config.shortcuts;
         let letter = |value: &String| shortcuts::menu_letter(keys, value);
-        let info = MF_STRING | MF_DISABLED;
-        let status = self.orch.lock_status();
-        if status == Status::Hidden {
-            return;
-        }
-        lines.separator();
-        match status {
-            Status::Hidden => {}
+        match self.orch.lock_status() {
             Status::Open {
                 day,
                 lock,
-                cutoff,
                 left,
                 today,
                 postpone_minutes,
                 ..
             } => {
+                lines.separator();
                 self.menu_lock_day = Some(day);
-                let text = format!(
-                    "PC locks at {}  \u{00B7}  cutoff {}",
-                    when(lock),
-                    when(cutoff)
-                );
-                lines.line(info, 0, &text, glyph::LOCK, None);
                 let label = format!("Postpone lock ({left} left)");
                 match postpone_menu(postpone_minutes) {
                     Ok(sub) if left > 0 => lines.line(
@@ -782,46 +1051,27 @@ impl App {
                     letter(&keys.menu.skip_lock),
                 );
             }
-            Status::CutoffPassed { lock } => {
-                let text = format!("PC locks at {} (cutoff passed)", when(lock));
-                lines.line(info, 0, &text, glyph::LOCK, None);
+            Status::Late { can_skip: true } => {
+                lines.separator();
+                lines.line(
+                    MF_STRING,
+                    ID_LOCK_SKIP_LATE,
+                    "Skip today's lock",
+                    glyph::SKIP_LOCK,
+                    letter(&keys.menu.skip_lock),
+                );
             }
-            Status::Next { lock } => {
-                let text = format!("Next PC lock {}", when(lock));
-                lines.line(info, 0, &text, glyph::LOCK, None);
+            Status::LockedUntil { can_end: true, .. } => {
+                lines.separator();
+                lines.line(
+                    MF_STRING,
+                    ID_LOCK_END,
+                    "End locked period...",
+                    glyph::UNLOCK,
+                    letter(&keys.menu.end_lock),
+                );
             }
-            Status::Skipped { next: Some(lock) } => {
-                let text = format!("PC lock skipped, next {}", when(lock));
-                lines.line(info, 0, &text, glyph::LOCK, None);
-            }
-            Status::Skipped { next: None } => {
-                lines.line(info, 0, "PC lock skipped", glyph::LOCK, None);
-            }
-            Status::Late { can_skip } => {
-                lines.line(info, 0, "Lock time passed, locking soon", glyph::LOCK, None);
-                if can_skip {
-                    lines.line(
-                        MF_STRING,
-                        ID_LOCK_SKIP_LATE,
-                        "Skip today's lock",
-                        glyph::SKIP_LOCK,
-                        letter(&keys.menu.skip_lock),
-                    );
-                }
-            }
-            Status::LockedUntil { end, can_end } => {
-                let text = format!("Locked until {}", when(end));
-                lines.line(info, 0, &text, glyph::LOCK, None);
-                if can_end {
-                    lines.line(
-                        MF_STRING,
-                        ID_LOCK_END,
-                        "End locked period...",
-                        glyph::UNLOCK,
-                        letter(&keys.menu.end_lock),
-                    );
-                }
-            }
+            _ => {}
         }
     }
 
@@ -1023,6 +1273,10 @@ impl App {
             let _ = SetMenuDefaultItem(menu, 0, 1);
             set_menu_bitmap(menu, 0, crate::ui::menu_icon());
             lines.separator();
+            if let Some(text) = self.lock_info() {
+                lines.line(MF_STRING | MF_DISABLED, 0, &text, glyph::LOCK, None);
+                lines.separator();
+            }
 
             let shortcut = |configured: &str| -> String {
                 if self.orch.config.hotkeys.enabled && hotkeys::parse(configured).is_some() {
@@ -1243,6 +1497,10 @@ impl App {
             ID_START_BREAK => self.handle_command(&Command::StartBreak),
             ID_STOP => self.handle_command(&Command::Stop),
             ID_SKIP => self.handle_command(&Command::Skip),
+            ID_HIDE_MINI if self.mini_hwnd.is_some() && self.orch.strict_in_force() => {
+                let refusal = self.orch.hide_refusal();
+                self.apply_events(refusal.into_iter().collect());
+            }
             ID_HIDE_MINI => {
                 self.orch.config.display.mini_window = !self.orch.config.display.mini_window;
                 let _ = self.orch.config.save();
@@ -1396,6 +1654,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_FORWARDED => {
             app.run_forwarded();
+            LRESULT(0)
+        }
+
+        crate::ui::lock_hover::WM_LOCK_HOVER => {
+            app.lock_hover_clicked(wparam.0, HWND(lparam.0 as *mut c_void));
+            LRESULT(0)
+        }
+
+        crate::ui::lock_hover::WM_LOCK_HOVER_CLOSED => {
+            app.lock_hover_closed(HWND(lparam.0 as *mut c_void));
             LRESULT(0)
         }
 
@@ -1560,6 +1828,16 @@ unsafe fn postpone_menu(longest: i64) -> windows::core::Result<HMENU> {
     }
     let _ = SetMenuDefaultItem(menu, (lengths.len() - 1) as u32, 1);
     Ok(menu)
+}
+
+/// A stretch of time as the hover card says it: "24 min", "2 h 5 min".
+fn span(ms: i64) -> String {
+    let minutes = (ms.max(0) + 59_999) / 60_000;
+    match minutes {
+        0..=59 => format!("{minutes} min"),
+        _ if minutes % 60 == 0 => format!("{} h", minutes / 60),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
 }
 
 /// `text` as a menu shows it, without an `&` turning the next letter into

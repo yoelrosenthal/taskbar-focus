@@ -17,7 +17,7 @@ mod view;
 mod tests;
 
 pub use occurrence::{Moment, Zone};
-pub use view::{Action, Card, CardKind, Status};
+pub use view::{Action, Card, CardKind, Glance, Status};
 
 use occurrence::{AwakeCountdown, Countdown, Fixed, Occurrence, Period, Rules};
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ impl Session {
     }
 
     /// Someone may be using the PC. An unknown lock state counts as unlocked.
-    fn present(self) -> bool {
+    pub fn present(self) -> bool {
         self.connected && !self.locked()
     }
 }

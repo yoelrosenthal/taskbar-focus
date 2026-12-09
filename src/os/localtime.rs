@@ -102,6 +102,20 @@ pub fn format_instant(wall: i64) -> String {
     format_time(ClockTime((local / MINUTE) as u16))
 }
 
+/// The time of day at an instant without the AM or PM marker, which the
+/// compact window has no room for.
+pub fn format_bare(wall: i64) -> String {
+    let time = format_instant(wall);
+    match day_halves() {
+        Some(halves) => halves
+            .iter()
+            .fold(time, |t, half| t.replace(half.as_str(), ""))
+            .trim()
+            .to_string(),
+        None => time,
+    }
+}
+
 /// The time at an instant, with the weekday unless it is today.
 pub fn format_when(wall: i64, now: i64) -> String {
     let wall = nearest_minute(wall);

@@ -7,6 +7,8 @@
 
 mod lock;
 
+pub use lock::Flash;
+
 use crate::cli::Command;
 use crate::clock::Clock;
 use crate::config::{Config, WakePolicy};

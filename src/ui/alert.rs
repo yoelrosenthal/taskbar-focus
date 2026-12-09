@@ -117,7 +117,7 @@ pub fn monitor_work(anchor: HWND) -> RECT {
 }
 
 /// Full bounds of every connected display, in virtual-screen coordinates.
-fn monitor_bounds(fallback: HWND) -> Vec<RECT> {
+pub fn monitor_bounds(fallback: HWND) -> Vec<RECT> {
     let mut rects = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
