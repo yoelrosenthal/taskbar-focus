@@ -38,7 +38,9 @@ fn scheduled_lock(cfg: &config::Config) -> String {
          after sleep (WTSQuerySessionInformation). It does this even when every\n  \
          day is off.\n  \
          On a strict day, between the cutoff and the end of the locked period,\n  \
-         the program's own Exit and --quit are refused. Signing out, shutting\n  \
+         the program's own Exit and --quit are refused and its timer window\n  \
+         cannot be hidden. In the last 10 seconds before a lock, a dark layer\n  \
+         that clicks pass through covers every screen. Signing out, shutting\n  \
          down, Task Manager and your password always work.\n\n",
         cfg.lock.locked_minutes
     ));

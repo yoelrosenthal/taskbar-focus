@@ -47,9 +47,10 @@ PC locks are off until you switch on a day. They lock the PC with
 `LockWorkStation`, and lock it again if it is unlocked during the locked period. The
 app always asks Windows to report locks and unlocks of your own session, even when
 every day is off. On a strict day the
-app's own Exit and `--quit` are refused between the cutoff and the end of the
-locked period. Signing out, shutting down, Task Manager and your password are
-never blocked. Some endpoint security products may notice a program that locks
+app's own Exit and `--quit` are refused, and its timer window cannot be hidden,
+between the cutoff and the end of the locked period. In the last 10 seconds before
+a lock, a dark layer that clicks pass through covers every screen. Signing out,
+shutting down, Task Manager and your password are never blocked. Some endpoint security products may notice a program that locks
 the PC repeatedly.
 
 **Start with Windows** is off by default. While it is on, the app keeps one value

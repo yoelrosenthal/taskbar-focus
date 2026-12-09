@@ -1021,8 +1021,12 @@ impl App {
                 lines.separator();
                 self.menu_lock_day = Some(day);
                 let label = format!("Postpone lock ({left} left)");
-                match postpone_menu(postpone_minutes) {
-                    Ok(sub) if left > 0 => lines.line(
+                let sub = match left {
+                    0 => None,
+                    _ => postpone_menu(postpone_minutes).ok(),
+                };
+                match sub {
+                    Some(sub) => lines.line(
                         MF_POPUP,
                         sub.0 as usize,
                         &label,

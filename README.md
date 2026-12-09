@@ -76,6 +76,10 @@ period early. Signing out, shutting down and your password always work.
 
 ![Warning that the PC locks at 1:04 PM, with Postpone 30 min and Dismiss](docs/images/lock-warning.png)
 
+On a lock day the timer window shows the lock beside the clock and turns
+amber in the last minute. Rest the pointer on it to see the details and to
+postpone or skip.
+
 The lock only happens while the app is running, so turn on **Start with
 Windows**.
 
