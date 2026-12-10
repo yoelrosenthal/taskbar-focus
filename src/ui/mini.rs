@@ -16,8 +16,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::WM_MOUSEHOVER;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_HOVER, TRACKMOUSEEVENT};
+use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::lock::settings::MINUTE;
@@ -76,6 +78,11 @@ fn phase_accent(p: Phase) -> COLORREF {
 
 struct State_ {
     app: *mut App,
+    /// Windows is watching for the pointer to rest on the window. It is armed
+    /// once and only again after it fires or the pointer leaves, because the
+    /// window's own moves every tick send mouse moves that would otherwise
+    /// restart the wait before it ends.
+    hover_armed: bool,
     fonts: Fonts,
 }
 
@@ -161,6 +168,7 @@ pub fn open(app: *mut App, geometry: Option<[i32; 4]>, topmost: bool) -> Option<
 
         let st = Box::new(State_ {
             app,
+            hover_armed: false,
             fonts: Fonts::new(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -1575,18 +1583,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KEYDOWN | WM_SYSKEYDOWN if (*st.app).mini_key(wparam.0 as u32) => LRESULT(0),
 
         WM_MOUSEMOVE => {
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_HOVER,
-                hwndTrack: hwnd,
-                dwHoverTime: HOVER_MS,
-            };
-            let _ = TrackMouseEvent(&mut track);
+            if !st.hover_armed {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_HOVER | TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: HOVER_MS,
+                };
+                st.hover_armed = TrackMouseEvent(&mut track).is_ok();
+            }
             LRESULT(0)
         }
 
         WM_MOUSEHOVER => {
+            st.hover_armed = false;
             (*st.app).mini_hovered();
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            st.hover_armed = false;
             LRESULT(0)
         }
 

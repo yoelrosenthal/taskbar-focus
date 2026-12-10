@@ -15,7 +15,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ui::wide;
@@ -48,11 +51,14 @@ const TIMER_WATCH: usize = 1;
 
 /// A point on the timeline, in Unix ms, with what it is called. Marks are
 /// labelled in the order given, and a label that would overlap one already
-/// drawn is left out, so the most important mark comes first.
+/// drawn is left out, so the most important mark comes first. Pointing at a
+/// mark shows what it means in place of the labels.
 #[derive(Clone, PartialEq)]
 pub struct Mark {
     pub at: i64,
     pub label: String,
+    /// The label and what the moment means.
+    pub about: String,
 }
 
 /// A stretch of time with the present and the moments that matter.
@@ -86,6 +92,13 @@ struct State {
     font_body: HFONT,
     font_small: HFONT,
     pressed: Option<usize>,
+    /// The mark the pointer is on.
+    hot_mark: Option<usize>,
+    /// The button the pointer is over, with [`ARROW`] added on a split
+    /// button's arrow.
+    hot_button: Option<usize>,
+    /// Windows is reporting when the pointer leaves the card.
+    tracking: bool,
     /// When the pointer was last over the card or the timer window.
     seen: u64,
 }
@@ -102,6 +115,7 @@ const AMBER: (u8, u8, u8) = (0xF4, 0xB2, 0x3E);
 const TRACK: (u8, u8, u8) = (0x3A, 0x36, 0x32);
 const BUTTON: (u8, u8, u8) = (0x3A, 0x36, 0x32);
 const BUTTON_DOWN: (u8, u8, u8) = (0x2C, 0x29, 0x26);
+const BUTTON_HOT: (u8, u8, u8) = (0x58, 0x52, 0x4B);
 
 fn c(colour: (u8, u8, u8)) -> COLORREF {
     rgb(colour.0, colour.1, colour.2)
@@ -217,6 +231,9 @@ pub fn show(owner: HWND, anchor: HWND, content: Content) -> Option<HWND> {
             font_body: make_font(14, FW_NORMAL.0 as i32),
             font_small: make_font(12, FW_NORMAL.0 as i32),
             pressed: None,
+            hot_mark: None,
+            hot_button: None,
+            tracking: false,
             seen: GetTickCount64(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -334,39 +351,40 @@ unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent
         },
         accent,
     );
-    let mut placed: Vec<(i32, i32)> = Vec::new();
-    for mark in &line.marks {
+    for (i, mark) in line.marks.iter().enumerate() {
         let x = x_of(mark.at);
+        let (tick, half) = match st.hot_mark {
+            Some(hot) if hot == i => (c(INK), 2),
+            Some(_) => (c(INK_DIM), 1),
+            None => (c(INK), 1),
+        };
         fill(
             hdc,
             RECT {
-                left: x - 1,
-                top: top + 2,
-                right: x + 1,
-                bottom: top + 14,
+                left: x - half,
+                top: top + 2 - half,
+                right: x + half,
+                bottom: top + 14 + half,
             },
-            c(INK),
+            tick,
         );
-        let width = label_width(hdc, st.font_small, &mark.label);
-        let l = (x - width / 2).clamp(4, W - 4 - width);
-        let r = l + width;
-        if placed.iter().any(|&(pl, pr)| l < pr + 8 && r + 8 > pl) {
-            continue;
+    }
+    match st.hot_mark.and_then(|i| line.marks.get(i)) {
+        Some(mark) => paint_label(hdc, st, &mark.about, x_of(mark.at), top, c(INK)),
+        None => {
+            let mut placed: Vec<(i32, i32)> = Vec::new();
+            for mark in &line.marks {
+                let x = x_of(mark.at);
+                let width = label_width(hdc, st.font_small, &mark.label);
+                let l = (x - width / 2).clamp(4, W - 4 - width);
+                let r = l + width;
+                if placed.iter().any(|&(pl, pr)| l < pr + 8 && r + 8 > pl) {
+                    continue;
+                }
+                placed.push((l, r));
+                paint_label(hdc, st, &mark.label, x, top, c(INK_DIM));
+            }
         }
-        placed.push((l, r));
-        text(
-            hdc,
-            st.font_small,
-            c(INK_DIM),
-            &mark.label,
-            RECT {
-                left: l,
-                top: top + 18,
-                right: r + 1,
-                bottom: top + 36,
-            },
-            DT_LEFT | DT_SINGLELINE,
-        );
     }
     let now = x_of(line.now);
     let dot = CreateSolidBrush(accent);
@@ -378,6 +396,66 @@ unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(dot.into());
     let _ = DeleteObject(pen.into());
+}
+
+/// Draw a label under the timeline, centred on `x` as far as the card allows.
+unsafe fn paint_label(hdc: HDC, st: &State, s: &str, x: i32, top: i32, colour: COLORREF) {
+    let width = label_width(hdc, st.font_small, s).min(W - 8);
+    let left = (x - width / 2).clamp(4, W - 4 - width);
+    text(
+        hdc,
+        st.font_small,
+        colour,
+        s,
+        RECT {
+            left,
+            top: top + 18,
+            right: left + width + 1,
+            bottom: top + 36,
+        },
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
+/// The mark the pointer is on: the nearest within a few pixels of it, while
+/// the pointer is on the timeline.
+fn mark_at(st: &State, lparam: LPARAM) -> Option<usize> {
+    let line = st.content.timeline.as_ref()?;
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let top = timeline_top(&st.content);
+    if y < top - 6 || y >= top + 36 {
+        return None;
+    }
+    let (left, right) = (PAD, W - PAD);
+    let span = (line.end - line.start).max(1) as f32;
+    line.marks
+        .iter()
+        .enumerate()
+        .map(|(i, mark)| {
+            let share = ((mark.at - line.start) as f32 / span).clamp(0.0, 1.0);
+            let mx = left + (share * (right - left) as f32).round() as i32;
+            (i, (mx - x).abs())
+        })
+        .filter(|&(_, distance)| distance <= 8)
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(i, _)| i)
+}
+
+/// Fill a button's shape, or only the part of it inside `part`.
+unsafe fn fill_button(hdc: HDC, rc: RECT, part: RECT, colour: COLORREF) {
+    let saved = SaveDC(hdc);
+    IntersectClipRect(hdc, part.left, part.top, part.right, part.bottom);
+    let brush = CreateSolidBrush(colour);
+    let pen = CreatePen(PS_SOLID, 1, colour);
+    let old_brush = SelectObject(hdc, brush.into());
+    let old_pen = SelectObject(hdc, pen.into());
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(pen.into());
+    let _ = RestoreDC(hdc, saved);
 }
 
 unsafe fn paint_arrow(hdc: HDC, rc: RECT) -> RECT {
@@ -458,18 +536,31 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
     let count = st.content.buttons.len();
     for (i, label) in st.content.buttons.iter().enumerate() {
         let rc = button_rect(i, count, h);
-        let down = st.pressed.is_some_and(|p| p & !ARROW == i);
-        let colour = c(if down { BUTTON_DOWN } else { BUTTON });
-        let brush = CreateSolidBrush(colour);
-        let pen = CreatePen(PS_SOLID, 1, colour);
-        let old_brush = SelectObject(hdc, brush.into());
-        let old_pen = SelectObject(hdc, pen.into());
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(pen.into());
-        let label_rc = match st.content.split == Some(i) {
+        let split = st.content.split == Some(i);
+        let arrow = RECT {
+            left: rc.right - ARROW_W,
+            ..rc
+        };
+        let main = match split {
+            true => RECT {
+                right: arrow.left,
+                ..rc
+            },
+            false => rc,
+        };
+        fill_button(hdc, rc, rc, c(BUTTON));
+        for (part, which) in [(main, i), (arrow, i | ARROW)] {
+            if part == arrow && !split {
+                continue;
+            }
+            let colour = match () {
+                _ if st.pressed == Some(which) => BUTTON_DOWN,
+                _ if st.pressed.is_none() && st.hot_button == Some(which) => BUTTON_HOT,
+                _ => continue,
+            };
+            fill_button(hdc, rc, part, c(colour));
+        }
+        let label_rc = match split {
             true => paint_arrow(hdc, rc),
             false => rc,
         };
@@ -556,6 +647,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     );
                 }
                 let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !st.tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                st.tracking = TrackMouseEvent(&mut tme).is_ok();
+            }
+            let hot = (mark_at(st, lparam), button_at(st, lparam));
+            if hot != (st.hot_mark, st.hot_button) {
+                (st.hot_mark, st.hot_button) = hot;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            st.tracking = false;
+            if st.hot_mark.is_some() || st.hot_button.is_some() {
+                st.hot_mark = None;
+                st.hot_button = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }

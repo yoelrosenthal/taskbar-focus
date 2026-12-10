@@ -680,15 +680,16 @@ impl App {
         let when = |at: i64| format_when(at, now);
         let locked = self.orch.config.lock.locked_minutes * 60_000;
         let glance = self.orch.lock_glance();
-        let mark = |at: i64, word: &str| Mark {
+        let mark = |at: i64, word: &str, about: &str| Mark {
             at,
             label: format!("{word} {}", format_bare(at)),
+            about: format!("{word} {} \u{b7} {about}", format_bare(at)),
         };
         let ahead = |cutoff: Option<i64>, lock: i64| {
-            let mut marks = vec![mark(lock, "Lock")];
-            marks.extend(cutoff.map(|c| mark(c, "Cutoff")));
+            let mut marks = vec![mark(lock, "Lock", "the PC locks")];
+            marks.extend(cutoff.map(|c| mark(c, "Cutoff", "last moment to postpone or skip")));
             if locked > 0 {
-                marks.push(mark(lock + locked, "Until"));
+                marks.push(mark(lock + locked, "Until", UNTIL_ABOUT));
             }
             Timeline {
                 start: lock - 2 * 60 * 60_000,
@@ -780,7 +781,10 @@ impl App {
                     start,
                     end,
                     now,
-                    marks: vec![mark(end, "Until"), mark(start, "Locked")],
+                    marks: vec![
+                        mark(end, "Until", UNTIL_ABOUT),
+                        mark(start, "Locked", "the PC locked"),
+                    ],
                 };
                 (
                     format!("Locked until {}", when(end)),
@@ -1834,6 +1838,9 @@ unsafe fn postpone_menu(longest: i64, lock: i64) -> windows::core::Result<HMENU>
     let _ = SetMenuDefaultItem(menu, (lines.len() - 1) as u32, 1);
     Ok(menu)
 }
+
+/// What the end of the locked period means, on the hover card's timeline.
+const UNTIL_ABOUT: &str = "unlocking before this locks it again";
 
 /// A stretch of time as the hover card says it: "24 min", "2 h 5 min".
 fn span(ms: i64) -> String {

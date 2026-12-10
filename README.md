@@ -90,10 +90,11 @@ screen darkens. Clicks still go through.
 ![The timer window three times: lock at 1:11, cutoff in 6 minutes, and 48 seconds before the lock](docs/images/timer-lock.png)
 
 Rest the pointer on the timer window to open a card with the lock time, the
-cutoff, the postponements left and a timeline. Before the cutoff it also has
-**Postpone** and **Skip today**.
+cutoff, the postponements left and a timeline. Point at a mark on the timeline
+to see what it means. Before the cutoff the card also has **Postpone** and
+**Skip today**.
 
-![Card above the timer window with the lock time, a timeline, and Postpone and Skip today buttons](docs/images/lock-hover.png)
+![Card above the timer window, with the pointer on the timeline's last mark: until 1:08, unlocking before this locks it again](docs/images/lock-hover.png)
 
 ### After the lock
 
