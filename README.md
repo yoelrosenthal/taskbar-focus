@@ -65,8 +65,6 @@ timer window and all keyboard shortcuts.
 Taskbar Focus can lock the PC at a set time on the days you choose. Set the
 days and times in **Settings → PC lock**.
 
-![PC lock settings with a 5:45 PM lock on weekdays](docs/images/settings-lock.png)
-
 ### Before the lock
 
 The cutoff is 30 minutes before the lock. Until then you can postpone the lock
@@ -86,8 +84,6 @@ On a lock day the timer window shows the lock time next to the clock. Near the
 cutoff it turns amber and counts down to the cutoff. In the last minute the
 whole window turns amber and counts the seconds, and in the last 10 seconds the
 screen darkens. Clicks still go through.
-
-![The timer window three times: lock at 1:11, cutoff in 6 minutes, and 48 seconds before the lock](docs/images/timer-lock.png)
 
 Rest the pointer on the timer window to open a card with the lock time, the
 cutoff, the postponements left and a timeline. Point at a mark on the timeline
