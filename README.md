@@ -86,11 +86,11 @@ whole window turns amber and counts the seconds, and in the last 10 seconds the
 screen darkens. Clicks still go through.
 
 Rest the pointer on the timer window to open a card with the lock time, the
-cutoff, the postponements left and a timeline. Point at a mark on the timeline
-to see what it means. Before the cutoff the card also has **Postpone** and
-**Skip today**.
+cutoff, the postponements left and a timeline: grey until the cutoff, amber up
+to the lock, red while the PC stays locked. Point at a stretch to see what it
+means. Before the cutoff the card also has **Postpone** and **Skip today**.
 
-![Card above the timer window, with the pointer on the timeline's last mark: until 1:08, unlocking before this locks it again](docs/images/lock-hover.png)
+![Card above the timer window, with a timeline of grey, amber and red stretches labelled Now 1:34, Cutoff 2:18 and Lock 2:48](docs/images/lock-hover.png)
 
 ### After the lock
 

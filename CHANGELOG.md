@@ -10,6 +10,18 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.8.0] - 2026-12-10
+
+### Added
+
+- draw the hover card's timeline as coloured stretches
+
+### Fixed
+
+- shrink the timer clock a little to keep the phase name
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.7.0...v0.8.0
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

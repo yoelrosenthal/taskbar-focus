@@ -1201,6 +1201,29 @@ unsafe fn blit_pixels(dc: HDC, x: i32, y: i32, w: i32, h: i32, pixels: &[u8]) {
 /// then the clock shrinks as far as needed.
 const ROOM_STEPS: [(bool, f32); 4] = [(true, 0.52), (false, 0.52), (false, 0.46), (false, 0.40)];
 
+/// How small the clock may get, against its natural width, to keep the phase
+/// name beside it in the side-by-side layout. Any smaller and the name is
+/// dropped instead, so the countdown stays the largest thing in the window.
+const PHASE_MIN_CLOCK: f32 = 0.75;
+
+/// Width the phase name needs in the side-by-side layout, on top of what the
+/// lock needs, or `None` when the line would not show it anyway.
+unsafe fn phase_room(
+    dc: HDC,
+    fonts: &Fonts,
+    state: &State,
+    lock: Option<&LockView>,
+) -> Option<i32> {
+    let variants = label_variants(state);
+    match lock {
+        Some(l) if l.keep_phase && l.show_chip => variants
+            .first()
+            .map(|p| text_width(dc, fonts.font_small, p) + CHIP_SPACE),
+        Some(_) => None,
+        None => variants.last().map(|p| text_width(dc, fonts.font_small, p)),
+    }
+}
+
 /// Draw the whole window into `mem`, which must hold a `w` by `h` bitmap.
 unsafe fn render(mem: HDC, w: i32, h: i32, view: &View, fonts: &mut Fonts) {
     let rc = RECT {
@@ -1290,20 +1313,47 @@ unsafe fn render(mem: HDC, w: i32, h: i32, view: &View, fonts: &mut Fonts) {
             fonts.chip_px = ((small_px as f32) * 0.8).round().max(11.0) as i32;
             fonts.font_chip = make_chip_font(fonts.chip_px);
             let need = lock.map(|l| room_needed(mem, fonts, &chip_metrics(fonts.chip_px), l));
-            let steps = match need {
-                Some(_) => &ROOM_STEPS[..],
-                None => &ROOM_STEPS[..1],
+            let clock_cap = |icon: Option<i32>, share: f32| {
+                ((w - text_left - beside_icon(icon) - pad_x) as f32 * share) as i32
             };
+            let label_left = |icon: Option<i32>| {
+                text_left + beside_icon(icon) + if icon.is_some() { 0 } else { 4 }
+            };
+            let with_phase = phase_room(mem, fonts, state, lock).and_then(|phase| {
+                let room = need.unwrap_or(0) + phase;
+                let natural = fit_font(
+                    mem,
+                    &time,
+                    avail_h,
+                    clock_cap(natural_icon, ROOM_STEPS[0].1).max(8),
+                    600,
+                );
+                let natural_w = text_width(mem, natural, &time);
+                let _ = DeleteObject(natural.into());
+                [natural_icon, None].into_iter().find_map(|icon| {
+                    let beside =
+                        w - pad_x - marks.advance(glyph_size) - 8 - room - label_left(icon);
+                    let max_w = beside.min(clock_cap(icon, ROOM_STEPS[0].1));
+                    (max_w as f32 >= natural_w as f32 * PHASE_MIN_CLOCK)
+                        .then(|| (icon, fit_font(mem, &time, avail_h, max_w, 600)))
+                })
+            });
+            let steps = match (&with_phase, need) {
+                (Some(_), _) => &[][..],
+                (None, Some(_)) => &ROOM_STEPS[..],
+                (None, None) => &ROOM_STEPS[..1],
+            };
+            if let Some((icon, font)) = with_phase {
+                fonts.font = font;
+                fonts.icon = icon;
+            }
             for (i, &(with_icon, share)) in steps.iter().enumerate() {
                 let icon = natural_icon.filter(|_| with_icon);
-                let content_left = text_left + beside_icon(icon);
-                let avail_w = ((w - content_left - pad_x) as f32 * share) as i32;
-                let font = fit_font(mem, &time, avail_h, avail_w.max(8), 600);
+                let font = fit_font(mem, &time, avail_h, clock_cap(icon, share).max(8), 600);
                 let fits = need.map_or(true, |n| {
                     let group_w = text_width(mem, font, &time) + marks.advance(glyph_size);
-                    let clock_left = (w - pad_x - group_w).max(content_left);
-                    let label_left = content_left + if icon.is_some() { 0 } else { 4 };
-                    n <= clock_left - 8 - label_left
+                    let clock_left = (w - pad_x - group_w).max(text_left + beside_icon(icon));
+                    n <= clock_left - 8 - label_left(icon)
                 });
                 if fits || i + 1 == steps.len() {
                     fonts.font = font;

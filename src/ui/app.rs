@@ -677,26 +677,36 @@ impl App {
     /// What the hover card says about the lock, and what its buttons do.
     fn hover_content(&self) -> Option<(crate::ui::lock_hover::Content, Hover)> {
         use crate::os::localtime::format_bare;
-        use crate::ui::lock_hover::{Content, Mark, Timeline};
+        use crate::ui::lock_hover::{Content, Mark, Timeline, Tone};
         let now = crate::os::lock::moment().wall;
         let when = |at: i64| format_when(at, now);
         let locked = self.orch.config.lock.locked_minutes * 60_000;
         let glance = self.orch.lock_glance();
-        let mark = |at: i64, word: &str, about: &str| Mark {
+        let mark = |at: i64, word: &str, about: &str, starts: Tone| Mark {
             at,
-            label: format!("{word} {}", format_bare(at)),
+            word: word.into(),
+            time: format_bare(at),
             about: format!("{word} {} \u{b7} {about}", format_bare(at)),
+            starts,
         };
         let ahead = |cutoff: Option<i64>, lock: i64| {
-            let mut marks = vec![mark(lock, "Lock", "the PC locks")];
-            marks.extend(cutoff.map(|c| mark(c, "Cutoff", "last moment to postpone or skip")));
+            let mut marks = vec![mark(lock, "Lock", "the PC locks", Tone::Locked)];
+            marks.extend(
+                cutoff.map(|c| mark(c, "Cutoff", "last moment to postpone or skip", Tone::Window)),
+            );
             if locked > 0 {
-                marks.push(mark(lock + locked, "Until", UNTIL_ABOUT));
+                marks.push(mark(lock + locked, "Until", UNTIL_ABOUT, Tone::Free));
             }
             Timeline {
                 start: lock - 2 * 60 * 60_000,
                 end: lock + locked.max(5 * 60_000),
                 now,
+                now_time: format_bare(now),
+                before: if cutoff.is_some() {
+                    Tone::Free
+                } else {
+                    Tone::Window
+                },
                 marks,
             }
         };
@@ -783,9 +793,11 @@ impl App {
                     start,
                     end,
                     now,
+                    now_time: format_bare(now),
+                    before: Tone::Locked,
                     marks: vec![
-                        mark(end, "Until", UNTIL_ABOUT),
-                        mark(start, "Locked", "the PC locked"),
+                        mark(end, "Until", UNTIL_ABOUT, Tone::Free),
+                        mark(start, "Locked", "the PC locked", Tone::Locked),
                     ],
                 };
                 (
