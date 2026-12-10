@@ -7,8 +7,8 @@
 //!
 //! [`choose`] runs its own message loop, the way a menu does, and returns once
 //! a line is chosen or the list is dismissed: by Escape, by a click anywhere
-//! else, by another window taking the focus, or by the card it came from
-//! closing.
+//! else, by another window taking the focus, by the card it came from
+//! closing, or by a lock coming due ([`cancel`]).
 
 use std::cell::Cell;
 use std::sync::Once;
