@@ -49,7 +49,7 @@ the menu.
 ![Small timer window showing Focus 24:55](docs/images/timer-window.png)
 
 By default it runs a Pomodoro cycle: focus, short break, focus again, and a long
-break every fourth round. Presets for 25/5, 90/15 and 15/3 are included.
+break every fourth round. It comes with presets for 25/5, 90/15 and 15/3.
 
 ## Settings
 
@@ -68,8 +68,8 @@ days and times in **Settings → PC lock**.
 ### Before the lock
 
 The cutoff is 30 minutes before the lock. Until then you can postpone the lock
-or skip today, and 10 minutes before the cutoff a warning opens in the middle
-of the screen. **Postpone** adds 30 minutes. Its arrow lists shorter
+or skip today. Ten minutes before the cutoff, a warning opens in the middle of
+the screen. **Postpone** adds 30 minutes. Its arrow lists shorter
 postponements in 5-minute steps, each with the lock time it gives. You get two
 postponements a day, whatever their length.
 
@@ -116,35 +116,50 @@ These work from any app. The tray menu also has a letter for each line.
 ## Command line
 
 Everything in the tray menu, the timer window's card and the Settings window
-can also be done from a terminal or a script. Commands go to the running app
-and print what happened:
+also works from a terminal or a script. Each command goes to the running app
+and prints what happened. A command that changes something starts the app
+first if it is closed.
 
 ```powershell
 taskbar-focus --start                  # also --break, --pause, --resume, --stop, --skip
-taskbar-focus --status                 # the timer and the coming PC lock
-taskbar-focus --status --json          # the same, for scripts
+taskbar-focus --status                 # the timer and the next PC lock
+taskbar-focus --status --json          # the same, as JSON
 taskbar-focus --postpone-lock 15       # also --skip-lock, --end-locked-period
 taskbar-focus --hide-timer             # also --show-timer, --reset-timer, --settings
 taskbar-focus --list-settings          # every setting as name = value
+taskbar-focus --get lock.friday.time
 taskbar-focus --set lock.friday.time 17:30
 taskbar-focus --help                   # every command, with examples
 ```
 
-A command exits with 0 when it was done, 1 when it was refused (the reason is
-printed: past the cutoff, a strict lock in force), 2 for a mistyped command
-and 3 when the app is not running. Strict focus and strict locks still ask on
-screen, as does a `--set` that would loosen them, and the command waits for
-your answer. `--set` follows the same rules
-as the Settings window, and works on the settings file when the app is
-closed.
+The exit code tells a script how the command went.
 
-In PowerShell, capture or pipe the output (`taskbar-focus --status |
-Out-String`) so the shell waits for the result.
+| Code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | Refused. The message gives the reason, such as a passed cutoff or a strict lock. |
+| 2 | Mistyped. The message shows the right form. |
+| 3 | The app is not running. |
+
+Running a command twice is safe. A second `--pause` or `--skip-lock` says it
+is already done and exits with 0.
+
+Strict focus and strict lock days still ask on screen before they give way,
+and so does a `--set` that would loosen them. The command waits for your
+answer, and exits with 1 if you keep the setting.
+
+`--set` accepts the same values as the Settings window. When the app is
+closed, `--list-settings`, `--get` and `--set` read and write the settings
+file. You can change presets from the command line, but not add or remove
+them.
+
+In PowerShell, pipe the output so the shell waits for the answer, as in
+`taskbar-focus --status | Out-String`. Redirecting with `>` captures nothing.
 
 ## Privacy
 
-No account, no telemetry and no network access. Settings are stored as plain
-text in `%APPDATA%\taskbar-focus`.
+No account, no telemetry and no network access. The app keeps its settings as
+plain text in `%APPDATA%\taskbar-focus`.
 
 ## Uninstall
 
