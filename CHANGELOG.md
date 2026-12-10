@@ -10,6 +10,26 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.7.0] - 2026-12-10
+
+### Added
+
+- show the PC lock in the timer window, with a hover card and a last-seconds dim
+- postpone a PC lock by a chosen length, and relock at once after a restart
+
+### Changed
+
+- Name a lock coming due among the ways the Postpone list closes
+- Address review: share the lock choice, keep the clock below the chip, follow monitors
+- docs: keep the README to six screenshots
+- Explain the hover card's timeline marks when pointed at, and open the card reliably
+- docs: show the PC lock in the timer window, the hover card and the Postpone list
+- Draw the postponement lengths as a dark list with the lock time each gives
+- Describe the timer window and the refused hide in the user docs, and stop leaking the postpone submenu
+- Keep the hover card's details and timeline labels from overlapping
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.6.3...v0.7.0
+
 ## [0.6.3] - 2026-12-08
 
 ### Fixed
