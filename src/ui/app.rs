@@ -27,6 +27,8 @@ use crate::ui::shortcuts;
 use crate::ui::tray::Tray;
 use crate::ui::wide;
 
+mod commands;
+
 /// A debug build uses its own names, so it can neither command an installed
 /// copy nor be mistaken for it.
 pub const CLASS_MAIN: &str = if cfg!(debug_assertions) {
@@ -153,8 +155,9 @@ pub struct App {
     /// While the tray menu is open: each menu, a key, and the position of the
     /// line that key chooses in that menu.
     menu_keys: Vec<(isize, char, u32)>,
-    /// Commands from other instances, so that their sender is never kept waiting.
-    forwarded: std::collections::VecDeque<Command>,
+    /// Commands from other instances, so that their sender is never kept waiting,
+    /// each with the window to answer when the sender waits for the outcome.
+    forwarded: std::collections::VecDeque<(Command, Option<HWND>)>,
     /// When a lock became due, until it is carried out.
     lock_due: Option<u64>,
     /// The PC lock card on screen, and what it stands for.
@@ -322,7 +325,7 @@ pub fn run(
         }
 
         if initial.is_remote_control() {
-            app.handle_command(&initial);
+            app.run_command(&initial, false);
         }
 
         SetTimer(Some(hwnd), TIMER_ID, TICK_MS, None);
@@ -520,7 +523,7 @@ impl App {
                 UiEvent::Warn(message) => {
                     notification_sent |= self.tray.notify(crate::APP_NAME, &message);
                 }
-                UiEvent::Notice { title, body } => {
+                UiEvent::Notice { title, body } | UiEvent::Refused { title, body } => {
                     let notice = (title, body);
                     if !self.notices.contains(&notice) {
                         self.notices.push_back(notice);
@@ -971,10 +974,8 @@ impl App {
     }
 
     fn run_forwarded(&mut self) {
-        match self.forwarded.pop_front() {
-            Some(Command::Quit) => self.request_exit(),
-            Some(cmd) => self.handle_command(&cmd),
-            None => {}
+        if let Some((cmd, reply_to)) = self.forwarded.pop_front() {
+            self.run_remote(cmd, reply_to);
         }
     }
 
@@ -1550,20 +1551,33 @@ impl App {
 
     /// Called by the settings window when the user saves.
     pub fn apply_config(&mut self, new: Config) {
-        if self.orch.replace_config(new) {
-            self.notices.push_back((
+        match self.apply_config_quietly(new) {
+            Ok(false) => {}
+            Ok(true) => self.notices.push_back((
                 "Some changes start later".into(),
                 "The coming lock is past its cutoff, so some of your changes to it, \
                  such as a new time, start with the lock after it. Everything else \
                  applies now."
                     .into(),
-            ));
+            )),
+            Err(e) => self.notices.push_back((
+                "Settings not saved".into(),
+                format!("Your changes apply until the app closes. {e}"),
+            )),
         }
-        let _ = self.orch.config.save();
+    }
+
+    /// Save and apply new settings. True when a change to the coming lock
+    /// starts only with the lock after it; an error when the file could not
+    /// be written, though the settings still apply until the app closes.
+    fn apply_config_quietly(&mut self, new: Config) -> std::io::Result<bool> {
+        let deferred = self.orch.replace_config(new);
+        let saved = self.orch.config.save();
         self.register_hotkeys();
         self.sync_mini_window();
         self.last_visual = None;
         self.refresh();
+        saved.map(|()| deferred)
     }
 
     pub fn config(&self) -> &Config {
@@ -1701,8 +1715,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     std::slice::from_raw_parts((*cds).lpData as *const u8, (*cds).cbData as usize);
                 if let Ok(text) = std::str::from_utf8(bytes) {
                     if let Some(cmd) = Command::decode(text) {
-                        app.forwarded.push_back(cmd);
+                        let reply_to =
+                            ((*cds).dwData != 0).then(|| HWND((*cds).dwData as *mut c_void));
+                        app.forwarded.push_back((cmd, reply_to));
                         let _ = PostMessageW(Some(hwnd), WM_FORWARDED, WPARAM(0), LPARAM(0));
+                        if reply_to.is_some() {
+                            return LRESULT(crate::cli::WILL_ANSWER);
+                        }
                     }
                 }
             }

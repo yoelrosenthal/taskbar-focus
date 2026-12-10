@@ -30,7 +30,7 @@ pub struct ClockTime(pub u16);
 
 impl ClockTime {
     /// Read the `17:45` form used in the settings file.
-    fn from_file(text: &str) -> Option<ClockTime> {
+    pub fn from_file(text: &str) -> Option<ClockTime> {
         let (h, m) = text.trim().split_once(':')?;
         let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
         (h < 24 && m < 60).then(|| ClockTime(h * 60 + m))

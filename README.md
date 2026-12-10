@@ -49,7 +49,7 @@ the menu.
 ![Small timer window showing Focus 24:55](docs/images/timer-window.png)
 
 By default it runs a Pomodoro cycle: focus, short break, focus again, and a long
-break every fourth round. Presets for 25/5, 90/15 and 15/3 are included.
+break every fourth round. It comes with presets for 25/5, 90/15 and 15/3.
 
 ## Settings
 
@@ -68,8 +68,8 @@ days and times in **Settings → PC lock**.
 ### Before the lock
 
 The cutoff is 30 minutes before the lock. Until then you can postpone the lock
-or skip today, and 10 minutes before the cutoff a warning opens in the middle
-of the screen. **Postpone** adds 30 minutes. Its arrow lists shorter
+or skip today. Ten minutes before the cutoff, a warning opens in the middle of
+the screen. **Postpone** adds 30 minutes. Its arrow lists shorter
 postponements in 5-minute steps, each with the lock time it gives. You get two
 postponements a day, whatever their length.
 
@@ -113,19 +113,56 @@ Windows**.
 
 These work from any app. The tray menu also has a letter for each line.
 
-From the command line:
+## Command line
+
+Everything in the tray menu, the timer window's card and the Settings window
+also works from a terminal or a script. Each command goes to the running app
+and prints what happened. A timer, lock or window command starts the app
+first if it is closed.
 
 ```powershell
-taskbar-focus --start
-taskbar-focus --toggle
-taskbar-focus --stop
-taskbar-focus --help
+taskbar-focus --start                  # also --break, --pause, --resume, --stop, --skip
+taskbar-focus --status                 # the timer and the next PC lock
+taskbar-focus --status --json          # the same, as JSON
+taskbar-focus --postpone-lock 15       # also --skip-lock, --end-locked-period
+taskbar-focus --hide-timer             # also --show-timer, --reset-timer, --settings
+taskbar-focus --list-settings          # every setting as name = value
+taskbar-focus --get lock.friday.time
+taskbar-focus --set lock.friday.time 17:30
+taskbar-focus --help                   # every command, with examples
 ```
+
+The exit code tells a script how the command went.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | Refused. The message gives the reason, such as a passed cutoff or a strict lock. |
+| 2 | Mistyped. The message shows the right form. |
+| 3 | The app is not running. |
+
+A command that sets a state can be repeated safely. A second `--pause` leaves
+the timer paused and exits with 0, and a second `--skip-lock` says the lock is
+already skipped. `--toggle`, `--skip` and `--postpone-lock` act again each
+time they run.
+
+Strict focus and strict lock days still ask on screen before they give way,
+and so does a `--set` that would loosen them. The command waits for your
+answer, and exits with 1 if you keep the setting.
+
+`--set` accepts the same values as the Settings window and refuses a number
+outside its range. When the app is closed, `--list-settings`, `--get` and
+`--set` read and write the settings file without starting the app. Presets are
+numbered from 0, as `--list-settings` shows. You can change them from the
+command line, but not add or remove them.
+
+In PowerShell, pipe the output so the shell waits for the answer, as in
+`taskbar-focus --status | Out-String`. Redirecting with `>` captures nothing.
 
 ## Privacy
 
-No account, no telemetry and no network access. Settings are stored as plain
-text in `%APPDATA%\taskbar-focus`.
+No account, no telemetry and no network access. The app keeps its settings as
+plain text in `%APPDATA%\taskbar-focus`.
 
 ## Uninstall
 

@@ -132,6 +132,14 @@ impl LockControl {
     }
 }
 
+/// An action turned down, with why.
+fn refusal(title: &str, body: &str) -> UiEvent {
+    UiEvent::Refused {
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
 fn notice(title: &str, body: &str) -> UiEvent {
     UiEvent::Notice {
         title: title.into(),
@@ -247,7 +255,7 @@ impl Orchestrator {
                 }
                 _ => self.why_not_adjustable(),
             };
-            return vec![notice("Lock not postponed", &why)];
+            return vec![refusal("Lock not postponed", &why)];
         }
         crate::audit::log("lock: postponed");
         if let Status::Open { lock, .. } = self.lock_status() {
@@ -258,7 +266,7 @@ impl Orchestrator {
 
     pub fn skip_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
         if !self.lock.engine.skip(day, moment(), &Local) {
-            return vec![notice("Lock not skipped", &self.why_not_adjustable())];
+            return vec![refusal("Lock not skipped", &self.why_not_adjustable())];
         }
         crate::audit::log("lock: skipped");
         self.lock.flash = Some((Flash::Skipped, moment().tick));
@@ -267,7 +275,7 @@ impl Orchestrator {
 
     pub fn skip_late_lock(&mut self) -> Vec<UiEvent> {
         if !self.lock.engine.skip_late() {
-            return vec![notice(
+            return vec![refusal(
                 "Lock not skipped",
                 "The lock can no longer be skipped.",
             )];
@@ -279,7 +287,7 @@ impl Orchestrator {
 
     pub fn end_locked_period(&mut self) -> Vec<UiEvent> {
         if !self.lock.engine.end_period() {
-            return vec![notice(
+            return vec![refusal(
                 "Locked period not ended",
                 "It has already ended, or a strict lock is in force.",
             )];
@@ -361,6 +369,12 @@ impl Orchestrator {
         (moment().tick - at < FLASH_FOR).then_some(flash)
     }
 
+    /// The last attempt to save the lock state failed, so a change to it would
+    /// be forgotten if the app restarted.
+    pub fn lock_unsaved(&self) -> bool {
+        self.lock.save_failed.is_some()
+    }
+
     /// A strict lock's cutoff has passed and its locked period has not ended,
     /// so the app may not be closed and the timer window may not be hidden.
     pub fn strict_in_force(&self) -> bool {
@@ -370,7 +384,7 @@ impl Orchestrator {
     /// Why the timer window may not be hidden right now, if it may not.
     pub fn hide_refusal(&self) -> Option<UiEvent> {
         self.strict_in_force().then(|| {
-            notice(
+            refusal(
                 "The timer window stays",
                 "A strict lock is in force. The window can be hidden again when its \
                  locked period ends.",
@@ -383,7 +397,7 @@ impl Orchestrator {
         if !self.strict_in_force() {
             return None;
         }
-        Some(notice(
+        Some(refusal(
             "Exit is not available",
             "A strict lock is in force. Exit returns when its locked period ends.",
         ))

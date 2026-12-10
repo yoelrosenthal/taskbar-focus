@@ -571,6 +571,25 @@ impl Config {
         }
     }
 
+    /// The settings as the file has them, or defaults when there is no file.
+    /// Unlike [`Self::load_checked`], a file that cannot be used is reported
+    /// and left where it is, for a command line to say so.
+    pub fn read() -> Result<Self, String> {
+        let path = config_path().ok_or("The settings folder could not be found.")?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
+        };
+        let mut c = toml::from_str::<Config>(&text)
+            .map_err(|e| format!("{} is not valid: {}", path.display(), e.message()))?;
+        if c.presets.is_empty() {
+            c.presets = default_presets();
+        }
+        c.lock.clamp();
+        Ok(c)
+    }
+
     /// Save atomically: write a sibling temp file then rename over the target,
     /// so a crash mid-write cannot leave a truncated config behind.
     pub fn save(&self) -> std::io::Result<()> {
