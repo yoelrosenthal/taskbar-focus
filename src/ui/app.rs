@@ -172,6 +172,8 @@ pub struct App {
 struct Hover {
     actions: Vec<HoverAction>,
     day: Option<Day>,
+    /// The lock time the Postpone button moves, in Unix ms.
+    lock: i64,
     longest_postponement: i64,
 }
 
@@ -698,6 +700,7 @@ impl App {
         let mut hover = Hover {
             actions: Vec::new(),
             day: None,
+            lock: 0,
             longest_postponement: 0,
         };
         let mut buttons = Vec::new();
@@ -713,6 +716,7 @@ impl App {
                 ..
             } => {
                 hover.day = Some(day);
+                hover.lock = lock;
                 hover.longest_postponement = postpone_minutes;
                 if left > 0 {
                     if crate::lock::settings::postpone_lengths(postpone_minutes).len() > 1 {
@@ -806,13 +810,14 @@ impl App {
 
     /// A button on the hover card was clicked.
     fn lock_hover_clicked(&mut self, index: usize, hwnd: HWND) {
-        use crate::ui::lock_hover::{arrow_point, ARROW};
+        use crate::ui::lock_hover::{button_on_screen, ARROW};
         let Some((_, hover)) = self.lock_hover.clone().filter(|(h, _)| *h == hwnd) else {
             return;
         };
         if index & ARROW != 0 {
-            let at = arrow_point(hwnd, index & !ARROW);
-            return self.postpone_by_choice(at, hover.longest_postponement, hover.day);
+            let button = button_on_screen(hwnd, index & !ARROW);
+            let lines = postpone_lines(hover.longest_postponement, hover.lock);
+            return self.postpone_by_choice(hwnd, button, lines, hover.day);
         }
         let id = match hover.actions.get(index) {
             Some(HoverAction::Postpone) => ID_LOCK_POSTPONE,
@@ -845,8 +850,9 @@ impl App {
             LockCard::Lock(card) => {
                 let day = Some(card.day);
                 if index & lock_card::ARROW != 0 {
-                    let at = lock_card::arrow_point(hwnd, index & !lock_card::ARROW);
-                    return self.postpone_by_choice(at, card.postpone_minutes, day);
+                    let button = lock_card::button_on_screen(hwnd, index & !lock_card::ARROW);
+                    let lines = postpone_lines(card.postpone_minutes, card.at);
+                    return self.postpone_by_choice(hwnd, button, lines, day);
                 }
                 match card.actions.get(index) {
                     Some(Action::Dismiss) => self.orch.dismiss_lock_card(&card),
@@ -861,39 +867,22 @@ impl App {
         self.sync_lock_card();
     }
 
-    /// Offer every postponement length in a menu at `at`, and postpone by the
-    /// one chosen.
+    /// Offer every postponement length in a list under `button`, a split
+    /// button on `card`, and postpone by the one chosen.
     fn postpone_by_choice(
         &mut self,
-        at: windows::Win32::Foundation::POINT,
-        longest: i64,
+        card: HWND,
+        button: windows::Win32::Foundation::RECT,
+        lines: Vec<crate::ui::postpone_list::Line>,
         day: Option<Day>,
     ) {
         if crate::ui::confirm::is_open() {
             return;
         }
-        let chosen = unsafe {
-            let Ok(menu) = postpone_menu(longest) else {
-                return;
-            };
-            let _ = SetForegroundWindow(self.hwnd);
-            self.menu_open = true;
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                at.x,
-                at.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            self.menu_open = false;
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            id.0 as usize
-        };
-        if chosen > ID_LOCK_POSTPONE_BY {
-            let minutes = (chosen - ID_LOCK_POSTPONE_BY) as i64;
+        self.menu_open = true;
+        let chosen = crate::ui::postpone_list::choose(card, button, lines);
+        self.menu_open = false;
+        if let Some(minutes) = chosen {
             let events = self.orch.postpone_lock(day, Some(minutes));
             self.apply_events(events);
         }
@@ -1023,7 +1012,7 @@ impl App {
                 let label = format!("Postpone lock ({left} left)");
                 let sub = match left {
                     0 => None,
-                    _ => postpone_menu(postpone_minutes).ok(),
+                    _ => postpone_menu(postpone_minutes, lock).ok(),
                 };
                 match sub {
                     Some(sub) => lines.line(
@@ -1815,20 +1804,34 @@ impl MenuLines {
     }
 }
 
-/// A menu of every length a lock can be postponed by, the longest in bold.
-/// Each line's id is [`ID_LOCK_POSTPONE_BY`] plus its minutes.
-unsafe fn postpone_menu(longest: i64) -> windows::core::Result<HMENU> {
+/// Every length a lock at `lock` can be postponed by, with the lock time
+/// each gives.
+fn postpone_lines(longest: i64, lock: i64) -> Vec<crate::ui::postpone_list::Line> {
+    crate::lock::settings::postpone_lengths(longest)
+        .into_iter()
+        .map(|minutes| crate::ui::postpone_list::Line {
+            minutes,
+            until: crate::os::localtime::format_bare(lock + minutes * 60_000),
+            main: minutes == longest,
+        })
+        .collect()
+}
+
+/// A menu of every length a lock at `lock` can be postponed by, with the lock
+/// time each gives and the longest in bold. Each line's id is
+/// [`ID_LOCK_POSTPONE_BY`] plus its minutes.
+unsafe fn postpone_menu(longest: i64, lock: i64) -> windows::core::Result<HMENU> {
     let menu = CreatePopupMenu()?;
-    let lengths = crate::lock::settings::postpone_lengths(longest);
-    for &minutes in &lengths {
+    let lines = postpone_lines(longest, lock);
+    for line in &lines {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
-            ID_LOCK_POSTPONE_BY + minutes as usize,
-            wide(&format!("{minutes} min")).as_pcwstr(),
+            ID_LOCK_POSTPONE_BY + line.minutes as usize,
+            wide(&format!("{} min\t\u{2192} {}", line.minutes, line.until)).as_pcwstr(),
         );
     }
-    let _ = SetMenuDefaultItem(menu, (lengths.len() - 1) as u32, 1);
+    let _ = SetMenuDefaultItem(menu, (lines.len() - 1) as u32, 1);
     Ok(menu)
 }
 

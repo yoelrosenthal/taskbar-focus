@@ -250,21 +250,33 @@ pub fn close(hwnd: HWND) {
     }
 }
 
-/// Where a menu opened from button `index`'s arrow should appear, in screen
-/// coordinates: below the button, right-aligned with it.
-pub fn arrow_point(hwnd: HWND, index: usize) -> POINT {
+/// Where button `index` is on screen, for the list its arrow opens.
+pub fn button_on_screen(hwnd: HWND, index: usize) -> RECT {
     unsafe {
         let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
         let (count, h) = st.as_ref().map_or((1, 0), |st| {
             (st.content.buttons.len().max(1), height(&st.content))
         });
         let rc = button_rect(index.min(count - 1), count, h);
-        let mut pt = POINT {
-            x: rc.right,
-            y: rc.bottom,
-        };
-        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
-        pt
+        let mut corners = [
+            POINT {
+                x: rc.left,
+                y: rc.top,
+            },
+            POINT {
+                x: rc.right,
+                y: rc.bottom,
+            },
+        ];
+        for pt in &mut corners {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, pt);
+        }
+        RECT {
+            left: corners[0].x,
+            top: corners[0].y,
+            right: corners[1].x,
+            bottom: corners[1].y,
+        }
     }
 }
 
@@ -529,7 +541,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_WATCH => {
             let now = GetTickCount64();
-            if pointer_near(hwnd, st.anchor) || GetCapture() == hwnd {
+            if pointer_near(hwnd, st.anchor)
+                || GetCapture() == hwnd
+                || crate::ui::postpone_list::is_open()
+            {
                 st.seen = now;
             } else if now - st.seen >= GRACE_MS {
                 if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {

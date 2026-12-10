@@ -395,19 +395,35 @@ unsafe fn paint_arrow(hdc: HDC, rc: RECT) -> RECT {
     RECT { right: left, ..rc }
 }
 
-/// Where a menu opened from button `index`'s arrow should appear, in screen
-/// coordinates: below the button, right-aligned with it.
-pub fn arrow_point(hwnd: HWND, index: usize) -> POINT {
+/// Where button `index` is on screen, for the list its arrow opens.
+pub fn button_on_screen(hwnd: HWND, index: usize) -> RECT {
     unsafe {
         let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
         let count = st.as_ref().map_or(1, |st| st.content.buttons.len()).max(1);
         let rc = button_rect(index.min(count - 1), count);
-        let mut pt = POINT {
+        to_screen(hwnd, rc)
+    }
+}
+
+unsafe fn to_screen(hwnd: HWND, rc: RECT) -> RECT {
+    let mut corners = [
+        POINT {
+            x: rc.left,
+            y: rc.top,
+        },
+        POINT {
             x: rc.right,
             y: rc.bottom,
-        };
-        let _ = ClientToScreen(hwnd, &mut pt);
-        pt
+        },
+    ];
+    for pt in &mut corners {
+        let _ = ClientToScreen(hwnd, pt);
+    }
+    RECT {
+        left: corners[0].x,
+        top: corners[0].y,
+        right: corners[1].x,
+        bottom: corners[1].y,
     }
 }
 

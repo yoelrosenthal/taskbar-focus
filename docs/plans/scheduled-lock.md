@@ -165,9 +165,11 @@ switch is never touched; the README says it can still stop the app from starting
   still showing the lock time. If a short postponement leaves the new cutoff
   inside the warning, the warning does not reopen at once.
 - **Postpone** is a split button: the main part postpones by the longest
-  postponement, and its arrow opens a menu of 5, 10, ... up to the longest, in
-  bold. A popup menu rather than a combo box, because the card never takes
-  focus. A longest postponement that is not a multiple of 5 is offered after
+  postponement, and its arrow opens a list of 5, 10, ... up to the longest, in
+  bold, each with the lock time it gives ("15 min → 6:00"). The list is drawn
+  in the card's dark colours rather than as a Windows menu, and works like one:
+  it takes the keyboard while open, and Escape or a click elsewhere closes it.
+  The tray menu's Postpone submenu shows the same lines. A longest postponement that is not a multiple of 5 is offered after
   the 5-minute steps below it, so existing settings keep working unchanged.
 - The early-unlock card counts down and carries **End locked period** on
   normal days. While its confirmation is open the card is hidden and that

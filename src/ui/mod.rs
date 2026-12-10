@@ -14,6 +14,7 @@ pub mod lock_card;
 pub mod lock_dim;
 pub mod lock_hover;
 pub mod mini;
+pub mod postpone_list;
 pub mod settings;
 pub mod shortcuts;
 pub mod tray;
