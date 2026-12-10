@@ -82,7 +82,13 @@ pub fn set(
     let mut changed = with_value(config, key, value)?;
     keep_active_preset(config, &mut changed, key)?;
     refuse_clamped(&changed, key, value)?;
-    check(&changed).map_err(|why| KeyError(format!("{key} not changed. {why}")))?;
+    let already = problems(config);
+    if let Some(why) = problems(&changed)
+        .into_iter()
+        .find(|p| !already.contains(p))
+    {
+        return Err(KeyError(format!("{key} not changed. {why}")));
+    }
     let before = list_file(config);
     let also = list_file(&changed)
         .into_iter()
@@ -106,20 +112,27 @@ fn refuse_clamped(changed: &Config, key: &str, value: &str) -> Result<(), KeyErr
     }
 }
 
-/// What the Settings window would refuse to save, named the way it names it.
-fn check(config: &Config) -> Result<(), String> {
-    for p in &config.presets {
-        let minutes = [p.focus_minutes, p.short_break_minutes, p.long_break_minutes];
-        if minutes.iter().any(|m| !m.is_finite() || *m <= 0.0) {
-            return Err(format!(
-                "Every length in preset \"{}\" needs a number of minutes greater than zero.",
-                p.name
-            ));
+/// Everything in `config` the Settings window would refuse to save, one line
+/// each. A change is refused only for a problem it adds, so a setting already
+/// wrong in the file can still be repaired one value at a time, and does not
+/// block changes elsewhere.
+fn problems(config: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, p) in config.presets.iter().enumerate() {
+        for (field, minutes) in [
+            ("focus_minutes", p.focus_minutes),
+            ("short_break_minutes", p.short_break_minutes),
+            ("long_break_minutes", p.long_break_minutes),
+        ] {
+            if !minutes.is_finite() || minutes <= 0.0 {
+                out.push(format!(
+                    "presets.{i}.{field} needs a number of minutes greater than zero."
+                ));
+            }
         }
         if p.sessions_before_long_break == 0 {
-            return Err(format!(
-                "Preset \"{}\" needs at least one session before a long break.",
-                p.name
+            out.push(format!(
+                "presets.{i}.sessions_before_long_break needs at least one session."
             ));
         }
     }
@@ -128,12 +141,15 @@ fn check(config: &Config) -> Result<(), String> {
         ("hotkeys.skip", &config.hotkeys.skip),
     ] {
         if !keys.trim().is_empty() && crate::ui::hotkeys::parse(keys).is_none() {
-            return Err(format!(
+            out.push(format!(
                 "{name} needs Ctrl, Alt, Shift or Win with a key, such as Ctrl+Alt+F, or nothing."
             ));
         }
     }
-    crate::ui::shortcuts::validate(&config.shortcuts)
+    if let Err(why) = crate::ui::shortcuts::validate(&config.shortcuts) {
+        out.push(why);
+    }
+    out
 }
 
 /// After `presets.N.name` changes, the active preset follows its new name, and

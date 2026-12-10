@@ -141,9 +141,10 @@ The exit code tells a script how the command went.
 | 2 | Mistyped. The message shows the right form. |
 | 3 | The app is not running. |
 
-Running a command twice is safe and exits with 0 both times. A second
-`--pause` leaves the timer paused, and a second `--skip-lock` says the lock is
-already skipped.
+A command that sets a state can be repeated safely. A second `--pause` leaves
+the timer paused and exits with 0, and a second `--skip-lock` says the lock is
+already skipped. `--toggle`, `--skip` and `--postpone-lock` act again each
+time they run.
 
 Strict focus and strict lock days still ask on screen before they give way,
 and so does a `--set` that would loosen them. The command waits for your
