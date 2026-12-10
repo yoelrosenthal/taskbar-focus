@@ -46,6 +46,9 @@ pub enum UiEvent {
     Warn(String),
     /// Something about a PC lock that Do Not Disturb must not hide.
     Notice { title: String, body: String },
+    /// An action was turned down, and why. Shown like [`UiEvent::Notice`], or
+    /// handed back to the command line that asked for it.
+    Refused { title: String, body: String },
     /// Close a completion alert without resuming the timer it paused.
     CloseAlert,
     /// Lock the PC, once no menu or dialog is in the way.
@@ -184,15 +187,30 @@ impl Orchestrator {
                     let _ = self.config.save();
                     out.push(UiEvent::Refresh);
                 } else {
-                    out.push(UiEvent::Warn(format!("No preset named \"{name}\"")));
+                    out.push(UiEvent::Refused {
+                        title: "Preset not changed".into(),
+                        body: format!("No preset named \"{name}\"."),
+                    });
                 }
                 return out;
             }
             Command::PostponeLock(minutes) => return self.postpone_lock(None, *minutes),
 
-            Command::Run | Command::Quit | Command::Help | Command::Version | Command::Explain => {
-                return Vec::new()
-            }
+            Command::SkipLock => return self.skip_lock(None),
+            Command::EndLockedPeriod => return self.end_locked_period(),
+            Command::Run
+            | Command::Quit
+            | Command::Help
+            | Command::Version
+            | Command::Explain
+            | Command::OpenSettings
+            | Command::ShowTimer
+            | Command::HideTimer
+            | Command::ResetTimer
+            | Command::Status { .. }
+            | Command::ListSettings
+            | Command::GetSetting(_)
+            | Command::SetSetting(..) => return Vec::new(),
         };
         self.apply(cmd)
     }

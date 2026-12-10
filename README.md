@@ -113,14 +113,32 @@ Windows**.
 
 These work from any app. The tray menu also has a letter for each line.
 
-From the command line:
+## Command line
+
+Everything in the tray menu, the timer window's card and the Settings window
+can also be done from a terminal or a script. Commands go to the running app
+and print what happened:
 
 ```powershell
-taskbar-focus --start
-taskbar-focus --toggle
-taskbar-focus --stop
-taskbar-focus --help
+taskbar-focus --start                  # also --break, --pause, --resume, --stop, --skip
+taskbar-focus --status                 # the timer and the coming PC lock
+taskbar-focus --status --json          # the same, for scripts
+taskbar-focus --postpone-lock 15       # also --skip-lock, --end-locked-period
+taskbar-focus --hide-timer             # also --show-timer, --reset-timer, --settings
+taskbar-focus --list-settings          # every setting as name = value
+taskbar-focus --set lock.friday.time 17:30
+taskbar-focus --help                   # every command, with examples
 ```
+
+A command exits with 0 when it was done, 1 when it was refused (the reason is
+printed: past the cutoff, a strict lock in force), 2 for a mistyped command
+and 3 when the app is not running. Strict focus and strict locks still ask on
+screen, and the command waits for your answer. `--set` follows the same rules
+as the Settings window, and works on the settings file when the app is
+closed.
+
+In PowerShell, capture or pipe the output (`taskbar-focus --status |
+Out-String`) so the shell waits for the result.
 
 ## Privacy
 

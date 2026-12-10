@@ -2,7 +2,26 @@
 //!
 //! Every verb is also what a second instance forwards to the running one, so
 //! `taskbar-focus.exe --start` from a script controls the timer already in the
-//! tray instead of launching a rival copy.
+//! tray instead of launching a rival copy. The second instance waits for the
+//! running one to say how the command went, prints that, and exits with one of
+//! the [`exit`] codes.
+
+/// Exit codes, the same for every command.
+pub mod exit {
+    /// Done, or nothing to do because it already was.
+    pub const OK: i32 = 0;
+    /// Turned down: past a cutoff, a strict lock in force, a confirmation
+    /// answered "keep", or no such preset. The reason is printed.
+    pub const REFUSED: i32 = 1;
+    /// The command line itself was wrong.
+    pub const USAGE: i32 = 2;
+    /// The command needs the app running, and it is not.
+    pub const NOT_RUNNING: i32 = 3;
+}
+
+/// What the running instance returns from `WM_COPYDATA` when it will answer
+/// the window it was given. An older version returns 1 and never answers.
+pub const WILL_ANSWER: isize = 2;
 
 /// A single instruction, from the command line or from another instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +39,21 @@ pub enum Command {
     /// Postpone today's PC lock by these minutes, or by the longest
     /// postponement.
     PostponeLock(Option<i64>),
+    /// Skip the coming PC lock, or the late-return warning's lock.
+    SkipLock,
+    EndLockedPeriod,
+    OpenSettings,
+    ShowTimer,
+    HideTimer,
+    /// Put the timer window back to its default size and place.
+    ResetTimer,
+    /// Report the timer and the PC lock, as JSON when asked.
+    Status {
+        json: bool,
+    },
+    ListSettings,
+    GetSetting(String),
+    SetSetting(String, String),
     Quit,
     Help,
     Version,
@@ -45,6 +79,17 @@ impl Command {
             Command::Preset(n) => format!("preset:{n}"),
             Command::PostponeLock(None) => "postpone-lock".into(),
             Command::PostponeLock(Some(m)) => format!("postpone-lock:{m}"),
+            Command::SkipLock => "skip-lock".into(),
+            Command::EndLockedPeriod => "end-locked-period".into(),
+            Command::OpenSettings => "settings".into(),
+            Command::ShowTimer => "show-timer".into(),
+            Command::HideTimer => "hide-timer".into(),
+            Command::ResetTimer => "reset-timer".into(),
+            Command::Status { json: false } => "status".into(),
+            Command::Status { json: true } => "status:json".into(),
+            Command::ListSettings => "list-settings".into(),
+            Command::GetSetting(key) => format!("get:{key}"),
+            Command::SetSetting(key, value) => format!("set:{key}={value}"),
             Command::Quit => "quit".into(),
             Command::Help => "help".into(),
             Command::Version => "version".into(),
@@ -63,14 +108,32 @@ impl Command {
             "toggle" => Command::Toggle,
             "skip" => Command::Skip,
             "postpone-lock" => Command::PostponeLock(None),
+            "skip-lock" => Command::SkipLock,
+            "end-locked-period" => Command::EndLockedPeriod,
+            "settings" => Command::OpenSettings,
+            "show-timer" => Command::ShowTimer,
+            "hide-timer" => Command::HideTimer,
+            "reset-timer" => Command::ResetTimer,
+            "status" => Command::Status { json: false },
+            "status:json" => Command::Status { json: true },
+            "list-settings" => Command::ListSettings,
             "quit" => Command::Quit,
             "help" => Command::Help,
             "version" => Command::Version,
             "explain" => Command::Explain,
-            other => match other.strip_prefix("postpone-lock:") {
-                Some(m) => Command::PostponeLock(Some(m.parse().ok()?)),
-                None => Command::Preset(other.strip_prefix("preset:")?.to_string()),
-            },
+            other => {
+                let (verb, rest) = other.split_once(':')?;
+                match verb {
+                    "postpone-lock" => Command::PostponeLock(Some(rest.parse().ok()?)),
+                    "preset" => Command::Preset(rest.to_string()),
+                    "get" => Command::GetSetting(rest.to_string()),
+                    "set" => {
+                        let (key, value) = rest.split_once('=')?;
+                        Command::SetSetting(key.to_string(), value.to_string())
+                    }
+                    _ => return None,
+                }
+            }
         })
     }
 
@@ -79,6 +142,23 @@ impl Command {
         !matches!(
             self,
             Command::Run | Command::Help | Command::Version | Command::Explain
+        )
+    }
+
+    /// Commands that report back without changing anything, so they never
+    /// start the app when it is not running.
+    pub fn only_asks(&self) -> bool {
+        matches!(
+            self,
+            Command::Status { .. } | Command::ListSettings | Command::GetSetting(_)
+        )
+    }
+
+    /// Commands that work on the settings file when the app is not running.
+    pub fn is_setting(&self) -> bool {
+        matches!(
+            self,
+            Command::ListSettings | Command::GetSetting(_) | Command::SetSetting(..)
         )
     }
 }
@@ -92,10 +172,11 @@ USAGE:
     taskbar-focus.exe [COMMAND]
 
 With no command, starts the app (or brings the running one to the front).
-Any command is forwarded to the already-running instance, so these are safe
-to call from scripts and shortcuts.
+Commands go to the running instance, wait for it, print what happened and exit
+with 0 done, 1 refused (the reason is printed), 2 wrong command line, or 3 the
+app is not running (for --status). Actions start the app if it is not running.
 
-COMMANDS:
+TIMER:
     --start             Start (or restart) a focus session
     --break             Start a break now
     --stop              Stop the current session and go idle
@@ -104,10 +185,35 @@ COMMANDS:
     --toggle            Start, pause or resume, depending on state
     --skip              End the current interval and move to the next
     --preset <NAME>     Switch to a named preset, e.g. --preset "Deep Work 90/15"
+    --status [--json]   Print the timer and the coming PC lock
+
+PC LOCK:
     --postpone-lock [MINUTES]
                         Postpone the next PC lock, before its cutoff. MINUTES is
                         5, 10, ... up to the longest postponement, which is the
                         default
+    --skip-lock         Skip the next PC lock, or the lock of a late-return
+                        warning
+    --end-locked-period End the locked period after an early unlock
+
+With strict focus, stopping or skipping a running focus session asks on screen
+first, as do skipping a strict lock and ending a locked period. The command
+waits for that answer.
+
+WINDOWS:
+    --settings          Open the Settings window
+    --show-timer        Show the timer window
+    --hide-timer        Hide the timer window
+    --reset-timer       Put the timer window back to its default size and place
+
+SETTINGS:
+    --list-settings     Print every setting as key = value
+    --get <KEY>         Print one setting
+    --set <KEY> <VALUE> Change one setting, with the same rules as the Settings
+                        window. Works on the settings file when the app is not
+                        running
+
+OTHER:
     --quit              Exit the running instance. Refused after the cutoff of a
                         strict lock, until its locked period ends
     --explain           Report exactly what this program does to your system,
@@ -115,6 +221,18 @@ COMMANDS:
                         Read-only: running it changes nothing.
     -h, --help          Show this help
     -V, --version       Show the version
+
+EXAMPLES:
+    taskbar-focus.exe --start
+    taskbar-focus.exe --status --json
+    taskbar-focus.exe --postpone-lock 15
+    taskbar-focus.exe --get lock.cutoff_minutes
+    taskbar-focus.exe --set behavior.auto_start_break false
+    taskbar-focus.exe --set lock.friday.time 17:30
+
+In PowerShell, capture or pipe the output, for example
+`taskbar-focus.exe --status | Out-String`, so the shell waits for the result
+and sets $LASTEXITCODE.
 "#
 );
 
@@ -143,26 +261,64 @@ where
                 Ok(m) if m > 0 => Command::PostponeLock(Some(m)),
                 _ => {
                     return Err(ParseError(format!(
-                        "--postpone-lock takes a number of minutes, not `{}`",
+                        "--postpone-lock takes a number of minutes, not `{}`\n  \
+                         taskbar-focus.exe --postpone-lock 15",
                         m.as_ref()
                     )))
                 }
             },
         },
+        "--skip-lock" => Command::SkipLock,
+        "--end-locked-period" => Command::EndLockedPeriod,
+        "--settings" => Command::OpenSettings,
+        "--show-timer" => Command::ShowTimer,
+        "--hide-timer" => Command::HideTimer,
+        "--reset-timer" => Command::ResetTimer,
+        "--status" => match it.next() {
+            None => Command::Status { json: false },
+            Some(flag) if flag.as_ref() == "--json" => Command::Status { json: true },
+            Some(other) => {
+                return Err(ParseError(format!(
+                    "--status takes only --json, not `{}`\n  taskbar-focus.exe --status --json",
+                    other.as_ref()
+                )))
+            }
+        },
+        "--list-settings" => Command::ListSettings,
+        "--get" => Command::GetSetting(needed(
+            &mut it,
+            "--get needs a setting name\n  taskbar-focus.exe --get lock.cutoff_minutes\n  \
+             All names: taskbar-focus.exe --list-settings",
+        )?),
+        "--set" => {
+            let key = needed(
+                &mut it,
+                "--set needs a setting name and a value\n  \
+                 taskbar-focus.exe --set behavior.auto_start_break false\n  \
+                 All names: taskbar-focus.exe --list-settings",
+            )?;
+            match key.split_once('=') {
+                Some((k, v)) => Command::SetSetting(k.trim().to_string(), v.trim().to_string()),
+                None => {
+                    let value = it.next().map(|v| v.as_ref().trim().to_string()).ok_or_else(
+                        || {
+                            ParseError(format!(
+                                "--set needs a value for {key}\n  taskbar-focus.exe --set {key} <VALUE>"
+                            ))
+                        },
+                    )?;
+                    Command::SetSetting(key, value)
+                }
+            }
+        }
         "--quit" | "--exit" => Command::Quit,
         "-h" | "--help" | "/?" => Command::Help,
         "-V" | "--version" => Command::Version,
         "--explain" => Command::Explain,
-        "--preset" => {
-            let name = it
-                .next()
-                .ok_or_else(|| ParseError("--preset needs a preset name".into()))?;
-            let name = name.as_ref().trim().to_string();
-            if name.is_empty() {
-                return Err(ParseError("--preset needs a preset name".into()));
-            }
-            Command::Preset(name)
-        }
+        "--preset" => Command::Preset(needed(
+            &mut it,
+            "--preset needs a preset name\n  taskbar-focus.exe --preset \"Deep Work 90/15\"",
+        )?),
         other => {
             return Err(ParseError(format!(
                 "unrecognised argument `{other}` (try --help)"
@@ -176,6 +332,18 @@ where
         )));
     }
     Ok(cmd)
+}
+
+/// The next argument, or `what` as the error when it is missing or blank.
+fn needed<I, S>(it: &mut I, what: &str) -> Result<String, ParseError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    it.next()
+        .map(|v| v.as_ref().trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ParseError(what.to_string()))
 }
 
 #[cfg(test)]
@@ -196,6 +364,18 @@ mod tests {
             Command::Preset("Deep Work 90/15".into()),
             Command::PostponeLock(None),
             Command::PostponeLock(Some(15)),
+            Command::SkipLock,
+            Command::EndLockedPeriod,
+            Command::OpenSettings,
+            Command::ShowTimer,
+            Command::HideTimer,
+            Command::ResetTimer,
+            Command::Status { json: false },
+            Command::Status { json: true },
+            Command::ListSettings,
+            Command::GetSetting("lock.cutoff_minutes".into()),
+            Command::SetSetting("lock.friday.time".into(), "17:30".into()),
+            Command::SetSetting("hotkeys.toggle".into(), "Ctrl+Alt+=".into()),
             Command::Quit,
             Command::Help,
             Command::Version,

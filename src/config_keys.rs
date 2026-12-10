@@ -1,0 +1,155 @@
+//! Settings by name, for `--list-settings`, `--get` and `--set`.
+//!
+//! A name is the path to a value in `config.toml`, such as
+//! `behavior.auto_start_break` or `lock.friday.time`; presets are numbered,
+//! as in `presets.1.focus_minutes`. A change is made on the TOML form of the
+//! settings and read back through the same code that loads the file, so a
+//! value the file would not accept is refused with the reason it gives.
+//! [`START_WITH_WINDOWS`] is the one name that is not in the file.
+
+use toml::Value;
+
+use crate::config::Config;
+
+/// The Start with Windows switch, kept by Windows rather than in the file.
+pub const START_WITH_WINDOWS: &str = "start_with_windows";
+
+/// Why a name or value was not accepted, ready to print.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyError(pub String);
+
+/// Every setting as `(name, value)`, the value written as in the file.
+pub fn list(config: &Config) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(root) = Value::try_from(config) {
+        flatten("", &root, &mut out);
+    }
+    out.push((
+        START_WITH_WINDOWS.into(),
+        crate::os::autostart::is_on().to_string(),
+    ));
+    out
+}
+
+fn flatten(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
+    let join = |name: &str| match prefix {
+        "" => name.to_string(),
+        p => format!("{p}.{name}"),
+    };
+    match value {
+        Value::Table(table) => {
+            for (name, v) in table {
+                flatten(&join(name), v, out);
+            }
+        }
+        Value::Array(items) if items.iter().all(Value::is_table) => {
+            for (i, v) in items.iter().enumerate() {
+                flatten(&join(&i.to_string()), v, out);
+            }
+        }
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// One setting, a string without its quotes so scripts can use it as is.
+pub fn get(config: &Config, key: &str) -> Result<String, KeyError> {
+    if key == START_WITH_WINDOWS {
+        return Ok(crate::os::autostart::is_on().to_string());
+    }
+    let root = Value::try_from(config).map_err(|e| KeyError(e.to_string()))?;
+    match find(&root, key)? {
+        Value::String(s) => Ok(s.clone()),
+        Value::Table(_) => Err(not_a_value(key)),
+        Value::Array(items) if items.iter().all(Value::is_table) => Err(not_a_value(key)),
+        other => Ok(other.to_string()),
+    }
+}
+
+/// `config` with `key` set to `value`, parsed as the kind of value already
+/// there. [`START_WITH_WINDOWS`] is not handled here.
+pub fn set(config: &Config, key: &str, value: &str) -> Result<Config, KeyError> {
+    let mut root = Value::try_from(config).map_err(|e| KeyError(e.to_string()))?;
+    let slot = find_mut(&mut root, key)?;
+    *slot = parse_like(slot, key, value)?;
+    let mut changed: Config = root
+        .try_into()
+        .map_err(|e: toml::de::Error| KeyError(format!("{key}: {}", e.message())))?;
+    if changed.presets.is_empty() {
+        changed.presets = config.presets.clone();
+    }
+    changed.lock.clamp();
+    Ok(changed)
+}
+
+/// Parse `bool` text the way people write it.
+pub fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_like(old: &Value, key: &str, value: &str) -> Result<Value, KeyError> {
+    let wrong = |kind: &str, example: &str| {
+        KeyError(format!(
+            "{key} takes {kind}, not `{value}`\n  taskbar-focus.exe --set {key} {example}"
+        ))
+    };
+    match old {
+        Value::Boolean(_) => parse_bool(value)
+            .map(Value::Boolean)
+            .ok_or_else(|| wrong("true or false", "true")),
+        Value::Integer(_) => value
+            .trim()
+            .parse()
+            .map(Value::Integer)
+            .map_err(|_| wrong("a whole number", "15")),
+        Value::Float(_) => value
+            .trim()
+            .parse()
+            .map(Value::Float)
+            .map_err(|_| wrong("a number", "25")),
+        Value::String(_) => Ok(Value::String(value.to_string())),
+        _ => Err(not_a_value(key)),
+    }
+}
+
+fn not_a_value(key: &str) -> KeyError {
+    KeyError(format!(
+        "{key} is a group of settings, not one value\n  \
+         Its settings: taskbar-focus.exe --list-settings"
+    ))
+}
+
+fn unknown(key: &str) -> KeyError {
+    KeyError(format!(
+        "no setting named {key}\n  All names: taskbar-focus.exe --list-settings"
+    ))
+}
+
+fn find<'a>(root: &'a Value, key: &str) -> Result<&'a Value, KeyError> {
+    let mut at = root;
+    for part in key.split('.') {
+        at = match at {
+            Value::Table(t) => t.get(part),
+            Value::Array(items) => part.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => None,
+        }
+        .ok_or_else(|| unknown(key))?;
+    }
+    Ok(at)
+}
+
+fn find_mut<'a>(root: &'a mut Value, key: &str) -> Result<&'a mut Value, KeyError> {
+    let mut at = root;
+    for part in key.split('.') {
+        at = match at {
+            Value::Table(t) => t.get_mut(part),
+            Value::Array(items) => part.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            _ => None,
+        }
+        .ok_or_else(|| unknown(key))?;
+    }
+    Ok(at)
+}
