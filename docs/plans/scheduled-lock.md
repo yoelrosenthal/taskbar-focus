@@ -20,25 +20,29 @@ and only before a cutoff (30 minutes before the lock by default).
 | # | Decision |
 | --- | --- |
 | Schedule | Each weekday has its own on/off, lock time and strict switch. Prefilled 5:45 PM, every day off |
-| Shared settings | Cutoff 30 min; warning 10 min before the cutoff; warning 1 min before the lock; postponement 30 min, at most 2 per day; locked period 15 min; return window 30 min; relock delay 10 s. All configurable |
+| Shared settings | Cutoff 30 min; warning 10 min before the cutoff; warning 1 min before the lock; longest postponement 30 min, at most 2 per day; locked period 15 min; return window 30 min; relock delay 10 s. All configurable |
 | Cutoff | Postpone and Skip are unavailable after it, on normal and strict days, except the late-return skip below. It moves with a postponed lock |
-| Postponement | Adds its length to the lock time. Crossing midnight still belongs to the original day |
+| Postponement | Any length from 5 min up to the longest postponement, in 5-minute steps, and the longest itself; the longest is the default. Every postponement counts toward the daily maximum, whatever its length. Adds the chosen length to the lock time. Crossing midnight still belongs to the original day |
 | Skip | Cancels one day's lock before the cutoff. Asks for confirmation on a strict day |
-| Strict lock | After the cutoff, Exit and `--quit` are refused and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
+| Strict lock | After the cutoff, Exit and `--quit` are refused, the timer window cannot be hidden and is shown again if it was, and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
 | Normal day | Settings and Exit keep working after the cutoff |
 | Focus session | The lock pauses a running timer. It stays paused until resumed by hand |
 | Do Not Disturb | Released by the lock; resuming focus turns it back on |
 | Locked period | 0 to 120 min, shared by all days; 0 locks once. It ends at a fixed time and keeps counting while asleep or off |
 | Early unlock | Shows "Locked until ..." for the relock delay, then locks again |
-| Start during a locked period | One 1-minute warning per locked period, then lock again (Q30). Nothing is shown or locked if the period ends within that minute. A later start keeps the first deadline; once it has passed, the early-unlock card is shown for the relock delay, then the PC locks. Decided by Opus and Fable for the maintainer |
+| Start during a locked period | Treated as an early unlock: "Locked until ..." for the relock delay, then lock again (Q30, decided by the maintainer, replacing the 1-minute warning first released). Nothing is locked if the period ends within the delay. Each start gives the delay afresh, so restarting the app repeatedly postpones the relock by the delay each time |
 | Time format | Shown in the Windows format; `5:45 PM` and `17:45` are both accepted (Q28) |
 | Emergency exit | Normal day: an **End locked period** button with confirmation. Strict day: none |
 | Asleep, off or app closed | Back within the return window: 1-minute warning, lock, full locked period from then. On a normal day that warning offers **Skip today**; a strict day still locks (Q27). Showing that warning does not extend the window: back after both the window and the warning's deadline, the lock is missed on every day. Back inside the window but after the deadline: a card for the relock delay, with **Skip today** on normal days, then lock (decided by Opus and Fable for the maintainer). Later: skip to the next lock. Already locked at lock time: the period starts at the lock time |
 | Persistence | Postponements, skip, passed cutoff and locked period survive an app restart and a clock change |
 | Lock failure | Overlay, `activity.log` entry, retry every 30 s until the locked period ends, or for one minute when it is 0 |
-| Warnings | Centre overlay, so Do Not Disturb cannot hide them. Before the cutoff: **Postpone 30 min** and **Dismiss**. Before the lock: **Dismiss** only, apart from the late-return skip. Neither pauses the timer |
-| Controls | New **PC lock** settings page; tray line with the next lock, **Postpone** and **Skip**; `--postpone-lock`; no hotkey |
+| Warnings | Centre overlay, so Do Not Disturb cannot hide them. Before the cutoff: **Postpone 30 min**, with a drop-down of the shorter lengths, and **Dismiss**. Before the lock: **Dismiss** only, apart from the late-return skip. Neither pauses the timer |
+| Controls | New **PC lock** settings page; tray line with the next lock, **Postpone** and **Skip**; `--postpone-lock [MINUTES]`, defaulting to the longest and refusing a length not offered; no hotkey |
 | Autostart | "Start with Windows" checkbox, off by default |
+| Timer window | On a lock day a chip beside the clock shows the lock, changing only at the warning steps: a quiet outline with the lock time ("5:45", or "at 17:45" on a 24-hour clock), filling as a day bar over the last 2 hours; an amber outline "Cutoff 10m" from the cutoff warning; solid amber "24m", minutes to the lock, after the cutoff; in the last minute, and during a late-return warning, the window turns amber with the lock countdown as the big number and the timer small ("Focus 22:49"), without the chip; "Until 6:00" with the relock countdown after an early unlock. "Lock 6:15" or "Skipped" shows for 4 s after a change. Strict days draw the padlock filled. When the chip needs room, the app icon is left out first, then the clock shrinks from 0.52 of the free width towards 0.40, only as far as needed; room is measured for the widest text the step can show, so nothing shifts as the numbers count down. A label that still does not fit is cut down: phase name, then the longer text, then the padlock alone |
+| Hover card | Resting the pointer on the timer window for half a second, while the chip shows, opens a card above it (below when there is no room): the lock time, minutes left, the cutoff, postponements left, a timeline whose marks explain themselves when pointed at, and before the cutoff **Postpone** (with the same drop-down) and **Skip today**; during a late-return warning on a normal day, **Skip today**; in a locked period on a normal day, **End locked period**. Its buttons light up under the pointer, the split button's two parts separately. The card never takes focus (the Postpone list it opens does, while open), closes once the pointer has left it and the window, and every action is also in the tray menu |
+| Menu lines | The tray and right-click menu start with one greyed line in the chip's words: "Lock at 5:45 PM (cutoff 5:15 PM)", "Cutoff in 10 min (5:15 PM)", "Locks in 24 min (5:45 PM)", "Locked until 6:00 PM", "Next lock: Thu 5:45 PM". The lock's actions stay in their own section further down |
+| Last seconds | In the last 10 s before the app locks the PC, including the relock countdown, a click-through dark layer fades in on every monitor, following monitors that come and go meanwhile, under the card and the timer window. The lock never waits for it, and a failure to create it is logged once |
 | Delivery | Icon is a separate pull request (`release:patch`); this is `release:minor` |
 
 ## 3. Design
@@ -78,7 +82,7 @@ current time; output is effects. It never calls Windows.
   identified by the session's saved logon time, because a lower tick count alone
   misses some reboots. After a new sign-in, or when the logon time cannot
   be read, it is the smaller of the checkpoint and the saved end.
-- The late-return and startup warnings last a fixed 60 s, separate from the
+- The late-return warning lasts a fixed 60 s, separate from the
   configurable warning before the lock. Their deadlines are saved, so restarting
   does not renew them. A countdown still ahead of its deadline continues, even
   past the end of the return window.
@@ -152,14 +156,23 @@ switch is never touched; the README says it can still stop the app from starting
   persisted until the timer starts or resumes and is restored before startup can
   engage DND.
 - Lock overlays use their own window slot and a generalised card with up to two
-  buttons. Countdown cards (early unlock, startup, late return) have no dimmed
+  buttons. Countdown cards (early unlock, late return) have no dimmed
   area, because it would block every click during the countdown, and always
   have **Dismiss**, which closes the card without stopping the countdown. Unlike alerts, a click on the dimmed area does not close them, and
   they stay until dismissed or no longer relevant.
 - The cutoff warning repeats before a moved cutoff while a postponement remains.
   It offers **Postpone** only then, and drops it once the cutoff passes while
-  still showing the lock time.
-- The early-unlock and startup cards count down and carry **End locked period** on
+  still showing the lock time. If a short postponement leaves the new cutoff
+  inside the warning, the warning does not reopen at once.
+- **Postpone** is a split button: the main part postpones by the longest
+  postponement, and its arrow opens a list of 5, 10, ... up to the longest, in
+  bold, each with the lock time it gives ("15 min → 6:00"). The list is drawn
+  in the card's dark colours rather than as a Windows menu, and works like one:
+  it is a window of its own that takes the keyboard while open, unlike the
+  cards, and Escape or a click elsewhere closes it, as does a lock coming due.
+  The tray menu's Postpone submenu shows the same lines. A longest postponement that is not a multiple of 5 is offered after
+  the 5-minute steps below it, so existing settings keep working unchanged.
+- The early-unlock card counts down and carries **End locked period** on
   normal days. While its confirmation is open the card is hidden and that
   countdown is paused in the engine, not only on screen.
 - When locked periods overlap, "Locked until ..." shows the latest end, and **End
@@ -187,7 +200,8 @@ switch is never touched; the README says it can still stop the app from starting
   Input accepts 24-hour and 12-hour forms with the locale's separator and markers
   as well as `:` and AM/PM.
 - Tray line by state: hidden with no lock enabled; lock time and cutoff, with
-  **Postpone** and postponements left (disabled at 0), and **Skip today**; lock time
+  a **Postpone lock** submenu of the same lengths and the postponements left
+  (disabled at 0), and **Skip today**; lock time
   with "cutoff passed"; "next ..." when no lock remains today; "skipped, next ...";
   "locked until ...", with **End locked period** when it is allowed. During a
   normal-day late-return warning it offers **Skip today**.
@@ -220,7 +234,8 @@ Windows** before uninstalling.
   and Task Manager on a strict day, DND release from paused focus, lock failure,
   a Scoop update, and that the logon time is stable across lock, unlock and
   reconnection.
-- Screenshots of the PC lock page, tray menu and each overlay from the maintainer.
+- Screenshots of the PC lock page, tray menu, each overlay, the timer window at
+  each chip step and size, the hover card and the dark layer from the maintainer.
 
 ## 6. Known limits
 

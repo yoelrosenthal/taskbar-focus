@@ -1,6 +1,6 @@
 //! What the user should currently see: the card on screen and the tray line.
 
-use super::occurrence::{Countdown, Occurrence};
+use super::occurrence::Occurrence;
 use super::settings::{weekday, Day, MINUTE};
 use super::{Enforcer, Engine, Moment, Session, Zone};
 
@@ -21,8 +21,6 @@ pub enum CardKind {
     Upcoming,
     /// Returned after the lock time.
     Late,
-    /// The app started during a locked period.
-    Startup,
     /// Unlocked during a locked period.
     Relock,
     /// Windows did not lock.
@@ -75,7 +73,123 @@ pub enum Status {
     },
 }
 
+/// What the timer window shows about the coming or current lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glance {
+    /// Before the cutoff warning. `lock` is in Unix ms.
+    Ahead { lock: i64, strict: bool },
+    /// From the cutoff warning until the cutoff.
+    Cutoff {
+        lock: i64,
+        cutoff: i64,
+        strict: bool,
+    },
+    /// After the cutoff, until the last minute.
+    Fixed { lock: i64, strict: bool },
+    /// The last minute before a lock, or a late return: ms until the PC locks.
+    Countdown { ms: i64 },
+    /// Unlocked early: the end of the locked period, and ms until it locks
+    /// again.
+    Relock { end: i64, ms: i64 },
+    /// In the locked period with nothing counting down.
+    Locked { end: i64, strict: bool },
+}
+
+/// How long before a lock, in ms, the timer window counts down the seconds.
+const LAST_MINUTE: i64 = MINUTE;
+
+/// The lock that matters right now, the most pressing first. The tray menu and
+/// the timer window both start from this, so they never disagree.
+enum Current<'a> {
+    /// In a locked period, with the longest time left of any.
+    Period {
+        left: i64,
+    },
+    /// Warning of a late return.
+    Late(&'a Occurrence),
+    /// A lock past its cutoff, the soonest first.
+    Fixed(&'a Occurrence),
+    /// A lock that can still be postponed or skipped.
+    Adjustable(&'a Occurrence),
+    None,
+}
+
 impl Engine {
+    /// The lock that matters right now.
+    fn current(&self, now: Moment, zone: &dyn Zone) -> Current<'_> {
+        let all = &self.saved.occurrences;
+        if let Some(left) = all
+            .iter()
+            .filter(|o| o.active())
+            .filter_map(|o| o.period.as_ref())
+            .map(|p| p.left.remaining)
+            .max()
+        {
+            return Current::Period { left };
+        }
+        if let Some(o) = all.iter().find(|o| o.warning_of_late_return()) {
+            return Current::Late(o);
+        }
+        if let Some(o) = all
+            .iter()
+            .filter(|o| o.pending() && o.fixed.is_some() && !o.missed(now, zone))
+            .min_by_key(|o| o.remaining(now, zone))
+        {
+            return Current::Fixed(o);
+        }
+        match self.adjustable(now, zone) {
+            Some(i) => Current::Adjustable(&all[i]),
+            None => Current::None,
+        }
+    }
+
+    /// What the timer window should show about locks. Changes nothing.
+    pub fn glance(&self, now: Moment, zone: &dyn Zone) -> Option<Glance> {
+        let o = match self.current(now, zone) {
+            Current::Period { left } => {
+                let end = now.wall + left;
+                return Some(match self.enforcer {
+                    Enforcer::Relock { until } if self.held.is_none() => Glance::Relock {
+                        end,
+                        ms: until - now.awake,
+                    },
+                    _ => Glance::Locked {
+                        end,
+                        strict: self
+                            .saved
+                            .occurrences
+                            .iter()
+                            .filter(|o| o.active())
+                            .any(|o| o.rules.day.strict),
+                    },
+                });
+            }
+            Current::Late(o) => {
+                let ms = match o.late_short {
+                    Some(short) => short.remaining,
+                    None => o.late.map_or(0, |d| d.remaining),
+                };
+                return Some(Glance::Countdown { ms });
+            }
+            Current::Fixed(o) | Current::Adjustable(o) => o,
+            Current::None => return None,
+        };
+        let left = o.remaining(now, zone);
+        let lock = now.wall + left;
+        let strict = o.rules.day.strict;
+        let cutoff = o.cutoff_instant(zone);
+        Some(match () {
+            _ if left <= LAST_MINUTE => Glance::Countdown { ms: left.max(0) },
+            _ if o.fixed.is_some() => Glance::Fixed { lock, strict },
+            _ if cutoff - now.wall <= o.rules.warn_before_cutoff => Glance::Cutoff {
+                lock,
+                cutoff,
+                strict,
+            },
+            _ => Glance::Ahead { lock, strict },
+        })
+    }
+
     /// The card that should be on screen, the most urgent first.
     pub fn card(&mut self, now: Moment, session: Session, zone: &dyn Zone) -> Option<Card> {
         if !session.present() || self.held.is_some() {
@@ -92,9 +206,7 @@ impl Engine {
         let cutoff = card.cutoff;
         match card.kind {
             CardKind::Failed => self.failure_dismissed = true,
-            CardKind::Late | CardKind::Startup | CardKind::Relock => {
-                self.countdown_dismissed = true
-            }
+            CardKind::Late | CardKind::Relock => self.countdown_dismissed = true,
             CardKind::Cutoff { .. } => {
                 self.change_day(card.day, |o| o.cutoff_dismissed = Some(cutoff))
             }
@@ -121,10 +233,6 @@ impl Engine {
             .max_by_key(|(_, p)| p.left.remaining)?;
         let (kind, ms) = match self.enforcer {
             Enforcer::Relock { until } => (CardKind::Relock, Some(until - now.awake)),
-            Enforcer::Startup => {
-                let warning = period.startup.filter(Countdown::running)?;
-                (CardKind::Startup, Some(warning.remaining))
-            }
             Enforcer::Retry { .. } | Enforcer::Attempting { .. } if self.failure_reported => {
                 (CardKind::Failed, None)
             }
@@ -222,44 +330,36 @@ impl Engine {
 
     pub fn status(&self, now: Moment, zone: &dyn Zone) -> Status {
         let all = &self.saved.occurrences;
-        let active = all.iter().filter(|o| o.active());
-        if let Some(left) = active
-            .filter_map(|o| o.period.as_ref())
-            .map(|p| p.left.remaining)
-            .max()
-        {
-            return Status::LockedUntil {
-                end: now.wall + left,
-                can_end: self.can_end(),
-            };
-        }
-        if let Some(o) = all.iter().find(|o| o.warning_of_late_return()) {
-            return Status::Late {
-                can_skip: !o.rules.day.strict,
-            };
-        }
-        if let Some(left) = all
-            .iter()
-            .filter(|o| o.pending() && o.fixed.is_some() && !o.missed(now, zone))
-            .map(|o| o.remaining(now, zone))
-            .min()
-        {
-            return Status::CutoffPassed {
-                lock: now.wall + left,
-            };
-        }
         let today = zone.day_of(now.wall);
-        if let Some(i) = self.adjustable(now, zone) {
-            let o = &all[i];
-            return Status::Open {
-                day: o.day,
-                lock: o.lock_instant(zone),
-                cutoff: o.cutoff_instant(zone),
-                left: o.postponements_left(),
-                strict: o.rules.day.strict,
-                today: o.day == today,
-                postpone_minutes: o.rules.postpone / MINUTE,
-            };
+        match self.current(now, zone) {
+            Current::Period { left } => {
+                return Status::LockedUntil {
+                    end: now.wall + left,
+                    can_end: self.can_end(),
+                }
+            }
+            Current::Late(o) => {
+                return Status::Late {
+                    can_skip: !o.rules.day.strict,
+                }
+            }
+            Current::Fixed(o) => {
+                return Status::CutoffPassed {
+                    lock: now.wall + o.remaining(now, zone),
+                }
+            }
+            Current::Adjustable(o) => {
+                return Status::Open {
+                    day: o.day,
+                    lock: o.lock_instant(zone),
+                    cutoff: o.cutoff_instant(zone),
+                    left: o.postponements_left(),
+                    strict: o.rules.day.strict,
+                    today: o.day == today,
+                    postpone_minutes: o.rules.postpone / MINUTE,
+                }
+            }
+            Current::None => {}
         }
         let next = self.next_lock(now, zone);
         if all.iter().any(|o| o.skipped && o.day == today) {

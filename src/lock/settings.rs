@@ -6,6 +6,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Milliseconds in a minute.
 pub const MINUTE: i64 = 60_000;
 
+/// The lengths a lock may be postponed by, in minutes: every 5 minutes below
+/// the longest postponement, then the longest itself.
+pub fn postpone_lengths(longest: i64) -> Vec<i64> {
+    (1..)
+        .map(|step| step * 5)
+        .take_while(|&m| m < longest)
+        .chain([longest])
+        .collect()
+}
+
 /// A local calendar date, as days since 1970-01-01.
 pub type Day = i64;
 

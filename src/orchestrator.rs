@@ -7,6 +7,8 @@
 
 mod lock;
 
+pub use lock::Flash;
+
 use crate::cli::Command;
 use crate::clock::Clock;
 use crate::config::{Config, WakePolicy};
@@ -186,7 +188,7 @@ impl Orchestrator {
                 }
                 return out;
             }
-            Command::PostponeLock => return self.postpone_lock(None),
+            Command::PostponeLock(minutes) => return self.postpone_lock(None, *minutes),
 
             Command::Run | Command::Quit | Command::Help | Command::Version | Command::Explain => {
                 return Vec::new()

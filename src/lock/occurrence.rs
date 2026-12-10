@@ -58,12 +58,6 @@ impl Countdown {
     pub fn running(&self) -> bool {
         self.remaining > 0
     }
-
-    /// Give back time during which the countdown was held.
-    pub fn extend(&mut self, by: i64) {
-        self.remaining += by;
-        self.end += by;
-    }
 }
 
 /// Time left that passes only while the PC is awake, kept across restarts.
@@ -176,9 +170,6 @@ pub struct Period {
     pub confirmed: bool,
     /// Until the period ends or, when its length is zero, until retries stop.
     pub left: Countdown,
-    /// The one warning shown when the app starts during this period.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub startup: Option<Countdown>,
 }
 
 /// One day's PC lock, named by its original local date.
@@ -249,9 +240,6 @@ impl Occurrence {
         let cap = |c: &mut Countdown, most: i64| c.remaining = c.remaining.min(most);
         if let Some(p) = self.period.as_mut() {
             cap(&mut p.left, self.rules.locked.max(MINUTE));
-            if let Some(s) = p.startup.as_mut() {
-                cap(s, MINUTE);
-            }
         }
         if let Some(late) = self.late.as_mut() {
             cap(late, MINUTE);

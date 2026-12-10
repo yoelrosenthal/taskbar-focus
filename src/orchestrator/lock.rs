@@ -3,9 +3,9 @@
 
 use super::{Orchestrator, UiEvent};
 use crate::config::Config;
-use crate::lock::settings::Day;
+use crate::lock::settings::{postpone_lengths, Day};
 use crate::lock::store::Loaded;
-use crate::lock::{Card, Effect, Engine, LockState, Saved, Session, Status};
+use crate::lock::{Card, Effect, Engine, Glance, LockState, Saved, Session, Status};
 use crate::os::localtime::{format_when, Local};
 use crate::os::lock::moment;
 use crate::timer::Cmd;
@@ -14,6 +14,18 @@ use crate::timer::Cmd;
 const CHECKPOINT_EVERY: i64 = 30_000;
 /// How long to wait after a failed save, in ms.
 const SAVE_RETRY: i64 = 5_000;
+/// How long the timer window shows a change just made, in ms.
+const FLASH_FOR: i64 = 4_000;
+
+/// A lock change just made by hand, which the timer window shows for a moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flash {
+    /// Postponed to this instant, in Unix ms.
+    Postponed {
+        lock: i64,
+    },
+    Skipped,
+}
 
 /// The lock engine, with what it needs from Windows.
 pub struct LockControl {
@@ -28,6 +40,8 @@ pub struct LockControl {
     registered: bool,
     /// Things to report once the window is up.
     waiting: Vec<UiEvent>,
+    /// The last change made by hand, and the tick it was made at.
+    flash: Option<(Flash, i64)>,
 }
 
 impl LockControl {
@@ -78,6 +92,7 @@ impl LockControl {
             read_only,
             registered: true,
             waiting,
+            flash: None,
         }
     }
 
@@ -212,12 +227,32 @@ impl Orchestrator {
             .apply_settings(&self.config.lock, moment(), &Local)
     }
 
-    /// Postpone the coming lock, or only the one the user was shown.
-    pub fn postpone_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
-        if !self.lock.engine.postpone(day, moment(), &Local) {
-            return vec![notice("Lock not postponed", &self.why_not_adjustable())];
+    /// Postpone the coming lock, or only the one the user was shown, by
+    /// `minutes` or by the longest postponement.
+    pub fn postpone_lock(&mut self, day: Option<Day>, minutes: Option<i64>) -> Vec<UiEvent> {
+        if !self.lock.engine.postpone(day, minutes, moment(), &Local) {
+            let why = match (self.lock_status(), minutes) {
+                (
+                    Status::Open {
+                        left,
+                        postpone_minutes,
+                        ..
+                    },
+                    Some(m),
+                ) if left > 0 && !postpone_lengths(postpone_minutes).contains(&m) => {
+                    format!(
+                        "It can be postponed by {} min, not {m}.",
+                        lengths_in_words(&postpone_lengths(postpone_minutes))
+                    )
+                }
+                _ => self.why_not_adjustable(),
+            };
+            return vec![notice("Lock not postponed", &why)];
         }
         crate::audit::log("lock: postponed");
+        if let Status::Open { lock, .. } = self.lock_status() {
+            self.lock.flash = Some((Flash::Postponed { lock }, moment().tick));
+        }
         self.after_lock_change()
     }
 
@@ -226,6 +261,7 @@ impl Orchestrator {
             return vec![notice("Lock not skipped", &self.why_not_adjustable())];
         }
         crate::audit::log("lock: skipped");
+        self.lock.flash = Some((Flash::Skipped, moment().tick));
         self.after_lock_change()
     }
 
@@ -237,6 +273,7 @@ impl Orchestrator {
             )];
         }
         crate::audit::log("lock: skipped on the late-return warning");
+        self.lock.flash = Some((Flash::Skipped, moment().tick));
         self.after_lock_change()
     }
 
@@ -302,14 +339,65 @@ impl Orchestrator {
         self.lock.engine.status(moment(), &Local)
     }
 
+    pub fn lock_glance(&self) -> Option<Glance> {
+        self.lock.engine.glance(moment(), &Local)
+    }
+
+    /// Ms until the app locks the PC, while someone may be using it and a
+    /// lock is being counted down.
+    pub fn lock_due_in(&self) -> Option<i64> {
+        if !self.lock.session.present() {
+            return None;
+        }
+        match self.lock_glance()? {
+            Glance::Countdown { ms } | Glance::Relock { ms, .. } => Some(ms),
+            _ => None,
+        }
+    }
+
+    /// The change made by hand in the last few seconds, if any.
+    pub fn lock_flash(&self) -> Option<Flash> {
+        let (flash, at) = self.lock.flash?;
+        (moment().tick - at < FLASH_FOR).then_some(flash)
+    }
+
+    /// A strict lock's cutoff has passed and its locked period has not ended,
+    /// so the app may not be closed and the timer window may not be hidden.
+    pub fn strict_in_force(&self) -> bool {
+        self.lock.engine.exit_refused(moment(), &Local)
+    }
+
+    /// Why the timer window may not be hidden right now, if it may not.
+    pub fn hide_refusal(&self) -> Option<UiEvent> {
+        self.strict_in_force().then(|| {
+            notice(
+                "The timer window stays",
+                "A strict lock is in force. The window can be hidden again when its \
+                 locked period ends.",
+            )
+        })
+    }
+
     /// Why the app may not be closed right now, if it may not.
     pub fn exit_refusal(&self) -> Option<UiEvent> {
-        if !self.lock.engine.exit_refused(moment(), &Local) {
+        if !self.strict_in_force() {
             return None;
         }
         Some(notice(
             "Exit is not available",
             "A strict lock is in force. Exit returns when its locked period ends.",
         ))
+    }
+}
+
+/// Postponement lengths as a notice says them: "5 or 7", "5, 10 or 15", and
+/// "5, 10, ... or 240" once there are more than four.
+fn lengths_in_words(lengths: &[i64]) -> String {
+    let words: Vec<String> = lengths.iter().map(i64::to_string).collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second, .., last] if words.len() > 4 => format!("{first}, {second}, ... or {last}"),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
     }
 }

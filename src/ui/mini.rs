@@ -16,8 +16,15 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::lock::settings::MINUTE;
+use crate::lock::Glance;
+use crate::orchestrator::Flash;
 use crate::timer::{Phase, State};
 use crate::ui::app::App;
 use crate::ui::wide;
@@ -45,6 +52,9 @@ const LABEL_MIN_H: i32 = 58;
 /// a click.
 const DRAG_SLOP: i32 = 4;
 
+/// How long the pointer rests on the window before the lock's card opens.
+const HOVER_MS: u32 = 500;
+
 /// Width of the invisible band along each edge that resizes the window.
 const RESIZE_MARGIN: i32 = 6;
 
@@ -68,11 +78,12 @@ fn phase_accent(p: Phase) -> COLORREF {
 
 struct State_ {
     app: *mut App,
-    /// Cached fonts, rebuilt only when the window shape or the string changes.
-    font: HFONT,
-    font_small: HFONT,
-    /// `(width, height, label shown, character count)` the fonts were fitted to.
-    fitted_for: (i32, i32, bool, i32),
+    /// Windows is watching for the pointer to rest on the window. It is armed
+    /// once and only again after it fires or the pointer leaves, because the
+    /// window's own moves every tick send mouse moves that would otherwise
+    /// restart the wait before it ends.
+    hover_armed: bool,
+    fonts: Fonts,
 }
 
 /// Where the window sits the first time it opens: on the taskbar, at its left
@@ -157,9 +168,8 @@ pub fn open(app: *mut App, geometry: Option<[i32; 4]>, topmost: bool) -> Option<
 
         let st = Box::new(State_ {
             app,
-            font: HFONT::default(),
-            font_small: HFONT::default(),
-            fitted_for: (0, 0, false, 0),
+            hover_armed: false,
+            fonts: Fonts::new(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
 
@@ -241,6 +251,21 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     let name: Vec<u16> = face.as_pcwstr().as_wide().to_vec();
     for (i, c) in name.iter().take(31).enumerate() {
         lf.lfFaceName[i] = *c;
+    }
+    CreateFontIndirectW(&lf)
+}
+
+/// The chip's semibold face, greyscale-antialiased because ClearType's
+/// coloured fringes show on the amber fill.
+unsafe fn make_chip_font(height: i32) -> HFONT {
+    let mut lf = LOGFONTW {
+        lfHeight: -height,
+        lfWeight: 600,
+        lfQuality: ANTIALIASED_QUALITY,
+        ..Default::default()
+    };
+    for (i, c) in "Segoe UI".encode_utf16().take(31).enumerate() {
+        lf.lfFaceName[i] = c;
     }
     CreateFontIndirectW(&lf)
 }
@@ -518,13 +543,687 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
 
     let app = &*st.app;
     let state = app.orch.timer.state();
+    let now = crate::os::lock::moment().wall;
+    let lock = lock_view(app.orch.lock_glance(), app.orch.lock_flash(), state, now);
+    let view = View {
+        state,
+        muted: app.orch.dnd_active() && app.config().dnd.mute_window,
+        lock: lock.as_ref(),
+    };
+    render(mem, w, h, &view, &mut st.fonts);
+
+    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+/// Everything the window draws, gathered first so drawing never reaches into
+/// [`App`].
+struct View<'a> {
+    state: &'a State,
+    muted: bool,
+    /// The PC lock, when there is one to show.
+    lock: Option<&'a LockView>,
+}
+
+/// What the fonts and layout were fitted to. Measuring on every tick would be
+/// wasteful, so they are rebuilt only when one of these changes.
+#[derive(Clone, Default, PartialEq)]
+struct FitKey {
+    w: i32,
+    h: i32,
+    stacked: bool,
+    /// Characters in the clock and the label.
+    chars: usize,
+    marks: (bool, bool),
+    /// The widest lock text that has to fit, if any.
+    lock: Option<String>,
+}
+
+/// Fonts and layout cached per window shape.
+struct Fonts {
+    font: HFONT,
+    font_small: HFONT,
+    /// The semibold face drawn inside the lock chip.
+    font_chip: HFONT,
+    /// Pixel height of `font_chip`, which the lock chip is sized from.
+    chip_px: i32,
+    /// The app icon's size, or `None` when it is left out to make room.
+    icon: Option<i32>,
+    fitted_for: Option<FitKey>,
+}
+
+impl Fonts {
+    fn new() -> Self {
+        Fonts {
+            font: HFONT::default(),
+            font_small: HFONT::default(),
+            font_chip: HFONT::default(),
+            chip_px: 0,
+            icon: None,
+            fitted_for: None,
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        for font in [self.font, self.font_small, self.font_chip] {
+            if !font.is_invalid() {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        self.font = HFONT::default();
+        self.font_small = HFONT::default();
+        self.font_chip = HFONT::default();
+        self.fitted_for = None;
+    }
+}
+
+/// The three looks of the lock chip, one per step towards the lock: quiet
+/// before the cutoff warning, an amber outline from the warning, solid amber
+/// once the lock can no longer change.
+#[derive(Clone, Copy, PartialEq)]
+enum ChipLook {
+    Quiet,
+    Amber,
+    Solid,
+}
+
+/// What the compact window shows for the PC lock.
+#[derive(Clone)]
+struct LockView {
+    /// Draw the chip at all. The last minute leaves it out: the amber window
+    /// already says "lock", and the room goes to the timer instead.
+    show_chip: bool,
+    /// Chip text, longest first. The padlock alone is the implicit last resort.
+    texts: Vec<String>,
+    look: ChipLook,
+    /// How far the day bar inside the chip has filled, if it has started.
+    fill: Option<f32>,
+    /// Strict days draw the padlock filled.
+    strict: bool,
+    /// Keep the phase name in front of the chip while both fit.
+    keep_phase: bool,
+    /// Text after the chip, such as the timer during the last minute, longest
+    /// first.
+    trailing: Vec<String>,
+    /// Replaces the clock, for the lock's own countdown.
+    clock: Option<String>,
+    /// The last minute and the relock delay: warm background, amber stripe.
+    urgent: bool,
+    /// The widest chip text and trailing text this step can show. The layout
+    /// makes room for these, so it does not shift as the numbers count down.
+    fit: (Option<String>, Option<String>),
+}
+
+/// How long before a lock the chip starts filling like a day bar.
+const DAY_BAR_MS: i64 = 2 * 60 * MINUTE;
+
+fn plain_chip(look: ChipLook, texts: Vec<String>) -> LockView {
+    let fit = texts.first().map(|t| widest(t));
+    LockView {
+        show_chip: true,
+        texts,
+        look,
+        fill: None,
+        strict: false,
+        keep_phase: false,
+        trailing: Vec::new(),
+        clock: None,
+        urgent: false,
+        fit: (fit, None),
+    }
+}
+
+/// `text` with every digit made `0`, the widest in Segoe UI, and an hour of
+/// one digit given two, so a countdown fits however its numbers change.
+fn widest(text: &str) -> String {
+    let zeroed: String = text
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    let lone_hour = zeroed
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|run| run.len() == 1);
+    match lone_hour {
+        true => zeroed.replacen('0', "00", 1),
+        false => zeroed,
+    }
+}
+
+/// Minutes until `ms` has passed, as the chip says them.
+fn minutes_text(ms: i64) -> String {
+    let minutes = (ms.max(0) + MINUTE - 1) / MINUTE;
+    match minutes {
+        0..=99 => format!("{minutes}m"),
+        _ => format!("{}h {}m", minutes / 60, minutes % 60),
+    }
+}
+
+/// Seconds until `ms` has passed, as `m:ss`.
+fn seconds_text(ms: i64) -> String {
+    let seconds = (ms.max(0) + 999) / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The timer beside the lock countdown, longest first.
+fn timer_aside(state: &State) -> Vec<String> {
+    match state {
+        State::Idle => vec!["Locking".into()],
+        State::Running {
+            phase, remaining, ..
+        }
+        | State::Paused {
+            phase, remaining, ..
+        } => {
+            let name = match phase {
+                Phase::Focus => "Focus",
+                _ => "Break",
+            };
+            let time = crate::orchestrator::mmss(*remaining);
+            vec![format!("{name} {time}"), time]
+        }
+    }
+}
+
+/// A lock time as the chip says it, longest first. A 24-hour time alone reads
+/// like a countdown, so it is said "at 17:45" while there is room.
+fn time_texts(prefix: Option<&str>, wall: i64) -> Vec<String> {
+    let time = crate::os::localtime::format_bare(wall);
+    let twelve = crate::os::localtime::day_halves().is_some();
+    match (prefix, twelve) {
+        (Some(p), _) => vec![format!("{p} {time}"), time],
+        (None, true) => vec![time],
+        (None, false) => vec![format!("at {time}"), time],
+    }
+}
+
+/// What the timer window shows about the PC lock, from the engine's summary
+/// and any change just made by hand.
+fn lock_view(
+    glance: Option<Glance>,
+    flash: Option<Flash>,
+    state: &State,
+    now: i64,
+) -> Option<LockView> {
+    let day_bar = |lock: i64| {
+        let left = lock - now;
+        (left <= DAY_BAR_MS).then(|| 1.0 - left.max(0) as f32 / DAY_BAR_MS as f32)
+    };
+    if flash == Some(Flash::Skipped) {
+        return Some(plain_chip(ChipLook::Quiet, vec!["Skipped".into()]));
+    }
+    let mut v = match glance? {
+        Glance::Ahead { lock, strict } => {
+            let mut v = plain_chip(ChipLook::Quiet, time_texts(None, lock));
+            v.fill = day_bar(lock);
+            v.strict = strict;
+            v.keep_phase = true;
+            v
+        }
+        Glance::Cutoff {
+            lock,
+            cutoff,
+            strict,
+        } => {
+            let left = minutes_text(cutoff - now);
+            let mut v = plain_chip(ChipLook::Amber, vec![format!("Cutoff {left}"), left]);
+            v.fill = day_bar(lock);
+            v.strict = strict;
+            v
+        }
+        Glance::Fixed { lock, strict } => {
+            let mut v = plain_chip(ChipLook::Solid, vec![minutes_text(lock - now)]);
+            v.strict = strict;
+            v
+        }
+        Glance::Countdown { ms } => {
+            let mut v = plain_chip(ChipLook::Solid, Vec::new());
+            v.show_chip = false;
+            v.trailing = timer_aside(state);
+            v.clock = Some(seconds_text(ms));
+            v.urgent = true;
+            v.fit = (None, v.trailing.first().map(|t| widest(t)));
+            v
+        }
+        Glance::Relock { end, ms } => {
+            let mut v = plain_chip(ChipLook::Solid, time_texts(Some("Until"), end));
+            v.clock = Some(seconds_text(ms));
+            v.urgent = true;
+            v
+        }
+        Glance::Locked { end, strict } => {
+            let mut v = plain_chip(ChipLook::Solid, time_texts(Some("Until"), end));
+            v.strict = strict;
+            v
+        }
+    };
+    if let (Some(Flash::Postponed { lock }), true) = (flash, v.show_chip) {
+        v.texts = time_texts(Some("Lock"), lock);
+        v.fit.0 = v.texts.first().map(|t| widest(t));
+        v.keep_phase = false;
+    }
+    Some(v)
+}
+
+const AMBER: (u8, u8, u8) = (0xF4, 0xB2, 0x3E);
+const AMBER_BG: (u8, u8, u8) = (0x2B, 0x23, 0x18);
+const CHIP_FILL: (u8, u8, u8) = (0x4A, 0x3A, 0x1E);
+const CHIP_EDGE: (u8, u8, u8) = (0x4E, 0x53, 0x5A);
+const CHIP_INK_DIM: (u8, u8, u8) = (0x90, 0x94, 0x9A);
+const CHIP_INK_SOLID: (u8, u8, u8) = (0x18, 0x1A, 0x1C);
+
+fn cref(c: (u8, u8, u8)) -> COLORREF {
+    rgb(c.0, c.1, c.2)
+}
+
+/// Sizes of the chip, all derived from the label font so it scales with the
+/// window.
+struct ChipMetrics {
+    h: i32,
+    pad: i32,
+    gap: i32,
+    lock_w: i32,
+    lock_h: i32,
+}
+
+/// Where the clock starts in the stacked layout: below the label, and below
+/// the lock chip, `chip_h` tall, when there is one.
+fn stacked_clock_top(h: i32, chip_h: Option<i32>) -> i32 {
+    let label_top = (h as f32 * 0.06) as i32;
+    let below_chip = chip_h.map_or(0, |c| label_top + c + 2);
+    ((h as f32 * 0.24) as i32).max(below_chip)
+}
+
+fn chip_metrics(chip_px: i32) -> ChipMetrics {
+    let h = ((chip_px as f32) * 1.6).round().max(12.0) as i32;
+    let lock_h = ((h as f32) * 0.56).round() as i32;
+    let lock_w = ((lock_h as f32) * 0.84).round() as i32;
+    ChipMetrics {
+        h,
+        pad: ((h as f32) * 0.3).round() as i32,
+        gap: ((h as f32) * 0.16).round().max(2.0) as i32,
+        lock_w,
+        lock_h,
+    }
+}
+
+unsafe fn chip_width(dc: HDC, fonts: &Fonts, m: &ChipMetrics, text: Option<&str>) -> i32 {
+    match text {
+        Some(t) => m.pad + m.lock_w + m.gap + text_width(dc, fonts.font_chip, t) + m.pad,
+        None => m.h.max(m.lock_w + 2 * ((m.h - m.lock_w) / 2)),
+    }
+}
+
+/// The width the lock needs beside the clock: its widest chip and trailing
+/// text, without the phase name.
+unsafe fn room_needed(dc: HDC, fonts: &Fonts, m: &ChipMetrics, lock: &LockView) -> i32 {
+    let trailing = lock
+        .fit
+        .1
+        .as_deref()
+        .map_or(0, |t| CHIP_SPACE + text_width(dc, fonts.font_small, t));
+    match lock.show_chip {
+        true => chip_width(dc, fonts, m, lock.fit.0.as_deref()) + trailing,
+        false => trailing,
+    }
+}
+
+/// Space between the parts of the label slot.
+const CHIP_SPACE: i32 = 6;
+
+/// One way of filling the label slot: phase name, chip, trailing text.
+struct ChipLine {
+    phase: Option<String>,
+    text: Option<String>,
+    trailing: Option<String>,
+    width: i32,
+}
+
+/// The richest line that fits `avail`, cut down in the same spirit as
+/// [`pick_label`]: drop the phase name, then the trailing text, then shorten
+/// the chip, then show the padlock alone.
+unsafe fn choose_chip_line(
+    dc: HDC,
+    fonts: &Fonts,
+    m: &ChipMetrics,
+    state: &State,
+    lock: &LockView,
+    avail: i32,
+) -> Option<ChipLine> {
+    let phase_name = label_variants(state).into_iter().next();
+    let mut options: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
+    let first_trailing = lock.trailing.first().cloned();
+    if lock.keep_phase {
+        for t in &lock.texts {
+            options.push((phase_name.clone(), Some(t.clone()), first_trailing.clone()));
+        }
+    }
+    for t in &lock.texts {
+        options.push((None, Some(t.clone()), first_trailing.clone()));
+    }
+    for tr in &lock.trailing {
+        options.push((None, None, Some(tr.clone())));
+    }
+    for t in &lock.texts {
+        options.push((None, Some(t.clone()), None));
+    }
+    options.push((None, None, None));
+
+    if !lock.show_chip {
+        return lock
+            .trailing
+            .iter()
+            .map(|t| (t, text_width(dc, fonts.font_small, t)))
+            .find(|(_, w)| *w <= avail)
+            .map(|(t, width)| ChipLine {
+                phase: None,
+                text: None,
+                trailing: Some(t.clone()),
+                width,
+            });
+    }
+    for (phase, text, trailing) in options {
+        let mut width = chip_width(dc, fonts, m, text.as_deref());
+        if let Some(p) = &phase {
+            width += text_width(dc, fonts.font_small, p) + CHIP_SPACE;
+        }
+        if let Some(t) = &trailing {
+            width += CHIP_SPACE + text_width(dc, fonts.font_small, t);
+        }
+        if width <= avail {
+            return Some(ChipLine {
+                phase,
+                text,
+                trailing,
+                width,
+            });
+        }
+    }
+    None
+}
+
+unsafe fn draw_small_text(
+    dc: HDC,
+    font: HFONT,
+    colour: COLORREF,
+    text: &str,
+    x: i32,
+    cy: i32,
+) -> i32 {
+    let w = text_width(dc, font, text);
+    let old = SelectObject(dc, font.into());
+    SetTextColor(dc, colour);
+    let mut r = RECT {
+        left: x,
+        top: cy - 40,
+        right: x + w + 2,
+        bottom: cy + 40,
+    };
+    let units = wide(text);
+    DrawTextW(
+        dc,
+        &mut units.as_pcwstr().as_wide().to_vec(),
+        &mut r,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(dc, old);
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_chip_line(
+    dc: HDC,
+    fonts: &Fonts,
+    m: &ChipMetrics,
+    line: &ChipLine,
+    lock: &LockView,
+    x: i32,
+    cy: i32,
+    label_colour: COLORREF,
+) {
+    let mut x = x;
+    if let Some(p) = &line.phase {
+        x += draw_small_text(dc, fonts.font_small, label_colour, p, x, cy) + CHIP_SPACE;
+    }
+    if !lock.show_chip {
+        if let Some(t) = &line.trailing {
+            draw_small_text(dc, fonts.font_small, label_colour, t, x, cy);
+        }
+        return;
+    }
+    x += draw_chip(dc, fonts, m, line.text.as_deref(), lock, x, cy);
+    if let Some(t) = &line.trailing {
+        draw_small_text(dc, fonts.font_small, label_colour, t, x + CHIP_SPACE, cy);
+    }
+}
+
+/// Draw the chip with its left edge at `x`, centred on `cy`. Returns its width.
+unsafe fn draw_chip(
+    dc: HDC,
+    fonts: &Fonts,
+    m: &ChipMetrics,
+    text: Option<&str>,
+    lock: &LockView,
+    x: i32,
+    cy: i32,
+) -> i32 {
+    let w = chip_width(dc, fonts, m, text);
+    let top = cy - m.h / 2;
+    let (ink, edge, base) = match lock.look {
+        ChipLook::Quiet => (CHIP_INK_DIM, Some(CHIP_EDGE), None),
+        ChipLook::Amber => (AMBER, Some(AMBER), None),
+        ChipLook::Solid => (CHIP_INK_SOLID, None, Some(AMBER)),
+    };
+    let lock_x = if text.is_some() {
+        m.pad as f32
+    } else {
+        ((w - m.lock_w) as f32) / 2.0
+    };
+    let lock_y = ((m.h - m.lock_h) as f32) / 2.0;
+    let pixels = chip_pixels(
+        w,
+        m.h,
+        (m.h as f32) * 0.28,
+        base,
+        edge,
+        if base.is_none() { lock.fill } else { None },
+        (lock_x, lock_y, m.lock_w as f32, m.lock_h as f32),
+        lock.strict || lock.look == ChipLook::Solid,
+        ink,
+    );
+    blit_pixels(dc, x, top, w, m.h, &pixels);
+
+    if let Some(t) = text {
+        let old = SelectObject(dc, fonts.font_chip.into());
+        SetTextColor(dc, cref(ink));
+        let mut r = RECT {
+            left: x + m.pad + m.lock_w + m.gap,
+            top,
+            right: x + w,
+            bottom: top + m.h,
+        };
+        let units = wide(t);
+        DrawTextW(
+            dc,
+            &mut units.as_pcwstr().as_wide().to_vec(),
+            &mut r,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old);
+    }
+    w
+}
+
+/// Signed distance to a rounded box centred on the origin; negative inside.
+fn round_box(qx: f32, qy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let ax = qx.abs() - (hw - r);
+    let ay = qy.abs() - (hh - r);
+    let (ox, oy) = (ax.max(0.0), ay.max(0.0));
+    (ox * ox + oy * oy).sqrt() + ax.max(ay).min(0.0) - r
+}
+
+/// Is this point on the padlock drawn in the box `(x, y, w, h)`?
+fn padlock_covers(px: f32, py: f32, b: (f32, f32, f32, f32), filled: bool) -> bool {
+    let (lx, ly, lw, lh) = b;
+    let s = (lw * 0.17).max(1.15);
+    let cx = lx + lw / 2.0;
+    let body_top = ly + lh * 0.46;
+    let body_h = ly + lh - body_top;
+    let body = round_box(
+        px - cx,
+        py - (body_top + body_h / 2.0),
+        lw / 2.0,
+        body_h / 2.0,
+        lw * 0.2,
+    );
+    let in_body = if filled {
+        body <= 0.0
+    } else {
+        body <= 0.0 && body >= -s
+    };
+    if in_body {
+        return true;
+    }
+    let outer = lw * 0.34;
+    let r = outer - s / 2.0;
+    let shackle_cy = ly + outer;
+    if py <= shackle_cy {
+        let d = ((px - cx).powi(2) + (py - shackle_cy).powi(2)).sqrt();
+        (d - r).abs() <= s / 2.0
+    } else if py <= body_top + 0.5 {
+        ((px - cx).abs() - r).abs() <= s / 2.0
+    } else {
+        false
+    }
+}
+
+/// Rasterise the chip and its padlock as premultiplied BGRA, top-down,
+/// supersampled like the tray icon so the corners and the padlock stay smooth.
+#[allow(clippy::too_many_arguments)]
+fn chip_pixels(
+    w: i32,
+    h: i32,
+    radius: f32,
+    base: Option<(u8, u8, u8)>,
+    edge: Option<(u8, u8, u8)>,
+    fill: Option<f32>,
+    lock: (f32, f32, f32, f32),
+    lock_filled: bool,
+    ink: (u8, u8, u8),
+) -> Vec<u8> {
+    const SS: i32 = 4;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+    let fill_x = fill.map(|f| f.clamp(0.0, 1.0) * w as f32);
+    let samples = (SS * SS) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0f32; 4];
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let d = round_box(px - hw, py - hh, hw, hh, radius);
+                    if d > 0.0 {
+                        continue;
+                    }
+                    let mut colour = base;
+                    if colour.is_none() && fill_x.is_some_and(|f| px <= f) {
+                        colour = Some(CHIP_FILL);
+                    }
+                    if let Some(e) = edge {
+                        if d > -1.0 {
+                            colour = Some(e);
+                        }
+                    }
+                    if padlock_covers(px, py, lock, lock_filled) {
+                        colour = Some(ink);
+                    }
+                    if let Some(c) = colour {
+                        acc[0] += c.2 as f32;
+                        acc[1] += c.1 as f32;
+                        acc[2] += c.0 as f32;
+                        acc[3] += 1.0;
+                    }
+                }
+            }
+            let idx = ((y * w + x) * 4) as usize;
+            out[idx] = (acc[0] / samples) as u8;
+            out[idx + 1] = (acc[1] / samples) as u8;
+            out[idx + 2] = (acc[2] / samples) as u8;
+            out[idx + 3] = (acc[3] / samples * 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Alpha-blend premultiplied BGRA pixels onto `dc` at `(x, y)`.
+unsafe fn blit_pixels(dc: HDC, x: i32, y: i32, w: i32, h: i32, pixels: &[u8]) {
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let Ok(bmp) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        return;
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(bmp.into());
+        return;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+    let src = CreateCompatibleDC(Some(dc));
+    let old = SelectObject(src, bmp.into());
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = AlphaBlend(dc, x, y, w, h, src, 0, 0, w, h, blend);
+    SelectObject(src, old);
+    let _ = DeleteDC(src);
+    let _ = DeleteObject(bmp.into());
+}
+
+/// The clock's share of the width beside it, and whether the app icon stays,
+/// in the order they are tried when the lock needs room: the icon goes first,
+/// then the clock shrinks as far as needed.
+const ROOM_STEPS: [(bool, f32); 4] = [(true, 0.52), (false, 0.52), (false, 0.46), (false, 0.40)];
+
+/// Draw the whole window into `mem`, which must hold a `w` by `h` bitmap.
+unsafe fn render(mem: HDC, w: i32, h: i32, view: &View, fonts: &mut Fonts) {
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let state = view.state;
+    let lock = view.lock;
+    let urgent = lock.is_some_and(|l| l.urgent);
     let idle = matches!(state, State::Idle);
     let accent = state
         .phase()
         .map(phase_accent)
         .unwrap_or(rgb(0x7A, 0x74, 0x70));
 
-    let bg = CreateSolidBrush(COLORREF(if idle { BG_IDLE } else { BG }));
+    let bg_colour = if urgent {
+        cref(AMBER_BG)
+    } else {
+        COLORREF(if idle { BG_IDLE } else { BG })
+    };
+    let bg = CreateSolidBrush(bg_colour);
     FillRect(mem, &rc, bg);
     let _ = DeleteObject(bg.into());
 
@@ -532,14 +1231,23 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     let pad_x = (w / 16).clamp(6, 14);
     let bar_h = (h / 10).clamp(3, 8);
     let paused = matches!(state, State::Paused { .. });
+    let lock_clock = lock.and_then(|l| l.clock.clone());
     let marks = Marks {
-        muted: app.orch.dnd_active() && app.config().dnd.mute_window,
-        paused,
+        muted: view.muted,
+        paused: paused && lock_clock.is_none(),
     };
 
-    let time = match state.remaining() {
-        Some(d) => crate::orchestrator::mmss(d),
-        None => "--:--".into(),
+    let time = match &lock_clock {
+        Some(t) => t.clone(),
+        None => match state.remaining() {
+            Some(d) => crate::orchestrator::mmss(d),
+            None => "--:--".into(),
+        },
+    };
+    let clock_colour = if lock_clock.is_some() {
+        cref(AMBER)
+    } else {
+        COLORREF(if idle { TEXT_DIM } else { TEXT })
     };
     let label = match state {
         State::Idle => "Idle".to_string(),
@@ -549,37 +1257,73 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
 
     let stripe_w = if stacked { 0 } else { (w / 40).clamp(3, 5) };
     let text_left = pad_x + stripe_w;
-    let icon = icon_size(w, h - bar_h, stacked);
+    let glyph_size = (((h - bar_h) as f32 * 0.42).round() as i32).clamp(6, 40);
+    let beside_icon = |icon: Option<i32>| icon.map_or(0, |size| size + 6);
+
+    let key = FitKey {
+        w,
+        h,
+        stacked,
+        chars: time.len() + label.len(),
+        marks: (marks.muted, marks.paused),
+        lock: lock.map(|l| format!("{:?}{:?}", l.fit, l.show_chip)),
+    };
+    if fonts.fitted_for.as_ref() != Some(&key) {
+        fonts.release();
+        let natural_icon = icon_size(w, h - bar_h, stacked);
+        if stacked {
+            let small_px = ((h as f32 * 0.15) as i32).clamp(10, 20);
+            let chip_px = small_px.max(11);
+            let top = stacked_clock_top(h, lock.map(|_| chip_metrics(chip_px).h));
+            let avail_h = (h - bar_h - top + 2).max(8);
+            fonts.font = fit_font(mem, &time, avail_h, (w - pad_x * 2).max(8), 600);
+            fonts.font_small = make_font(small_px, 400);
+            fonts.chip_px = chip_px;
+            fonts.font_chip = make_chip_font(fonts.chip_px);
+            let need = lock.map(|l| room_needed(mem, fonts, &chip_metrics(fonts.chip_px), l));
+            fonts.icon =
+                natural_icon.filter(|&size| need.map_or(true, |n| n <= w - (pad_x + size + 6) * 2));
+        } else {
+            let avail_h = (h - bar_h - 4).max(8);
+            let small_px = (avail_h as f32 * 0.44) as i32;
+            fonts.font_small = make_font(small_px, 500);
+            fonts.chip_px = ((small_px as f32) * 0.8).round().max(11.0) as i32;
+            fonts.font_chip = make_chip_font(fonts.chip_px);
+            let need = lock.map(|l| room_needed(mem, fonts, &chip_metrics(fonts.chip_px), l));
+            let steps = match need {
+                Some(_) => &ROOM_STEPS[..],
+                None => &ROOM_STEPS[..1],
+            };
+            for (i, &(with_icon, share)) in steps.iter().enumerate() {
+                let icon = natural_icon.filter(|_| with_icon);
+                let content_left = text_left + beside_icon(icon);
+                let avail_w = ((w - content_left - pad_x) as f32 * share) as i32;
+                let font = fit_font(mem, &time, avail_h, avail_w.max(8), 600);
+                let fits = need.map_or(true, |n| {
+                    let group_w = text_width(mem, font, &time) + marks.advance(glyph_size);
+                    let clock_left = (w - pad_x - group_w).max(content_left);
+                    let label_left = content_left + if icon.is_some() { 0 } else { 4 };
+                    n <= clock_left - 8 - label_left
+                });
+                if fits || i + 1 == steps.len() {
+                    fonts.font = font;
+                    fonts.icon = icon;
+                    break;
+                }
+                let _ = DeleteObject(font.into());
+            }
+        }
+        fonts.fitted_for = Some(key);
+    }
+    let icon = fonts.icon;
     let content_left = match icon {
         Some(size) if !stacked => text_left + size + 6,
         _ => text_left,
     };
 
-    // Rebuild the fonts only when the shape of the window or the length of the
-    // string changes; measuring on every tick would be wasteful.
-    let key = (w, h, stacked, (time.len() + label.len()) as i32);
-    if st.fitted_for != key {
-        if !st.font.is_invalid() {
-            let _ = DeleteObject(st.font.into());
-            let _ = DeleteObject(st.font_small.into());
-        }
-        if stacked {
-            let avail_h = (h - bar_h - (h as f32 * 0.22) as i32).max(8);
-            st.font = fit_font(mem, &time, avail_h, (w - pad_x * 2).max(8), 600);
-            st.font_small = make_font(((h as f32 * 0.15) as i32).clamp(10, 20), 400);
-        } else {
-            // Side-by-side: the clock takes the right half so the phase stays
-            // readable next to it.
-            let avail_h = (h - bar_h - 4).max(8);
-            let avail_w = ((w - content_left - pad_x) as f32 * 0.52) as i32;
-            st.font = fit_font(mem, &time, avail_h, avail_w.max(8), 600);
-            st.font_small = make_font((avail_h as f32 * 0.44) as i32, 500);
-        }
-        st.fitted_for = key;
-    }
-
     SetBkMode(mem, TRANSPARENT);
     let label_colour = if paused { accent } else { COLORREF(TEXT_DIM) };
+    let chip_m = chip_metrics(fonts.chip_px);
 
     if let Some(size) = icon {
         let (x, y) = if stacked {
@@ -601,73 +1345,84 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     }
 
     if stacked {
-        let beside_icon = icon.map_or(0, |size| size + 6);
-        let label_w = w - (pad_x + beside_icon) * 2;
-        if let Some(text) = pick_label(mem, st.font_small, state, label_w) {
-            let old_font = SelectObject(mem, st.font_small.into());
-            SetTextColor(mem, label_colour);
-            let mut lr = RECT {
-                left: pad_x,
-                top: (h as f32 * 0.06) as i32,
-                right: w - pad_x,
-                bottom: h,
-            };
-            let lw = wide(&text);
-            DrawTextW(
-                mem,
-                &mut lw.as_pcwstr().as_wide().to_vec(),
-                &mut lr,
-                DT_CENTER | DT_TOP | DT_SINGLELINE,
-            );
-            SelectObject(mem, old_font);
+        let label_top = (h as f32 * 0.06) as i32;
+        let label_w = w - (pad_x + beside_icon(icon)) * 2;
+        match lock {
+            Some(l) => {
+                if let Some(line) = choose_chip_line(mem, fonts, &chip_m, state, l, label_w) {
+                    let x = (w - line.width) / 2;
+                    let cy = label_top + chip_m.h / 2;
+                    draw_chip_line(mem, fonts, &chip_m, &line, l, x, cy, label_colour);
+                }
+            }
+            None => {
+                if let Some(text) = pick_label(mem, fonts.font_small, state, label_w) {
+                    let old_font = SelectObject(mem, fonts.font_small.into());
+                    SetTextColor(mem, label_colour);
+                    let mut lr = RECT {
+                        left: pad_x,
+                        top: label_top,
+                        right: w - pad_x,
+                        bottom: h,
+                    };
+                    let lw = wide(&text);
+                    DrawTextW(
+                        mem,
+                        &mut lw.as_pcwstr().as_wide().to_vec(),
+                        &mut lr,
+                        DT_CENTER | DT_TOP | DT_SINGLELINE,
+                    );
+                    SelectObject(mem, old_font);
+                }
+            }
         }
 
         draw_clock_group(
             mem,
-            st.font,
+            fonts.font,
             &time,
             marks,
-            COLORREF(if idle { TEXT_DIM } else { TEXT }),
+            clock_colour,
             accent,
             RECT {
                 left: pad_x,
-                top: (h as f32 * 0.24) as i32,
+                top: stacked_clock_top(h, lock.map(|_| chip_m.h)),
                 right: w - pad_x,
                 bottom: h - bar_h,
             },
             DT_CENTER,
         );
     } else {
-        // A coloured stripe down the left edge: at taskbar height it is the
-        // fastest way to see focus vs break vs paused without reading anything.
         let sr = RECT {
             left: 0,
             top: 0,
             right: stripe_w,
             bottom: h - bar_h,
         };
-        let sb = CreateSolidBrush(accent);
+        let sb = CreateSolidBrush(if urgent { cref(AMBER) } else { accent });
         FillRect(mem, &sr, sb);
         let _ = DeleteObject(sb.into());
 
-        // Reserve the clock's own width first, then offer the label whatever is
-        // left. Letting both spans cover the full width made them overlap.
-        let glyph_size = (((h - bar_h) as f32 * 0.42).round() as i32).clamp(6, 40);
-        let group_w = text_width(mem, st.font, &time) + marks.advance(glyph_size);
+        let group_w = text_width(mem, fonts.font, &time) + marks.advance(glyph_size);
         let clock_left = (w - pad_x - group_w).max(content_left);
         let label_left = if icon.is_some() {
             content_left
         } else {
             text_left + 4
         };
-        let chosen = pick_label(mem, st.font_small, state, clock_left - 8 - label_left);
+        let avail = clock_left - 8 - label_left;
+
+        let (chosen, chip_line) = match lock {
+            Some(l) => (None, choose_chip_line(mem, fonts, &chip_m, state, l, avail)),
+            None => (pick_label(mem, fonts.font_small, state, avail), None),
+        };
 
         draw_clock_group(
             mem,
-            st.font,
+            fonts.font,
             &time,
             marks,
-            COLORREF(if idle { TEXT_DIM } else { TEXT }),
+            clock_colour,
             accent,
             RECT {
                 left: content_left,
@@ -675,15 +1430,28 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
                 right: w - pad_x,
                 bottom: h - bar_h,
             },
-            if chosen.is_some() {
+            if chosen.is_some() || chip_line.is_some() {
                 DT_RIGHT
             } else {
                 DT_CENTER
             },
         );
 
+        if let (Some(line), Some(l)) = (&chip_line, lock) {
+            draw_chip_line(
+                mem,
+                fonts,
+                &chip_m,
+                line,
+                l,
+                label_left,
+                (h - bar_h) / 2,
+                label_colour,
+            );
+        }
+
         if let Some(text) = chosen {
-            let old_font = SelectObject(mem, st.font_small.into());
+            let old_font = SelectObject(mem, fonts.font_small.into());
             SetTextColor(mem, label_colour);
             let mut lr = RECT {
                 left: label_left,
@@ -731,12 +1499,6 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     let border = CreateSolidBrush(COLORREF(BORDER));
     FrameRect(mem, &rc, border);
     let _ = DeleteObject(border.into());
-
-    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(mem);
-    let _ = EndPaint(hwnd, &ps);
 }
 
 /// Window procedure for the compact window.
@@ -831,6 +1593,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_KEYDOWN | WM_SYSKEYDOWN if (*st.app).mini_key(wparam.0 as u32) => LRESULT(0),
 
+        WM_MOUSEMOVE => {
+            if !st.hover_armed {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_HOVER | TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: HOVER_MS,
+                };
+                st.hover_armed = TrackMouseEvent(&mut track).is_ok();
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEHOVER => {
+            st.hover_armed = false;
+            (*st.app).mini_hovered();
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            st.hover_armed = false;
+            LRESULT(0)
+        }
+
         WM_RBUTTONUP | WM_CONTEXTMENU => {
             (*st.app).show_menu();
             LRESULT(0)
@@ -852,11 +1638,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_DESTROY => {
-            let st = Box::from_raw(ptr);
-            if !st.font.is_invalid() {
-                let _ = DeleteObject(st.font.into());
-                let _ = DeleteObject(st.font_small.into());
-            }
+            let mut st = Box::from_raw(ptr);
+            st.fonts.release();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
