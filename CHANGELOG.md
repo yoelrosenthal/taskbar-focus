@@ -10,6 +10,27 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.9.0] - 2026-12-10
+
+### Added
+
+- reach every feature from the command line, with answers
+
+### Fixed
+
+- refuse only problems a --set adds, and say which commands repeat safely
+- compare preset names without regard to case, as --preset does
+- answer a first command in a console, and check --set like Settings
+- act on review of the command line
+- start the app on its own when a command's output is piped
+- confirm loosening a strict setting from --set, and let go of the console
+
+### Changed
+
+- docs: plainer command line section, with an exit code table
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.8.0...v0.9.0
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

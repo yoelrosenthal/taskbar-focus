@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-focus"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
