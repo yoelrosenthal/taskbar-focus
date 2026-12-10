@@ -42,6 +42,10 @@ const PAD: i32 = 18;
 const BUTTON_H: i32 = 32;
 const ARROW_W: i32 = 30;
 const GAP: i32 = 8;
+/// The bar and the two lines of labels under it.
+const TIMELINE_H: i32 = 52;
+/// Space kept between two labels under the timeline.
+const LABEL_GAP: i32 = 6;
 
 /// How often the card checks where the pointer is, in ms.
 const WATCH_MS: u32 = 150;
@@ -49,16 +53,31 @@ const WATCH_MS: u32 = 150;
 const GRACE_MS: u64 = 400;
 const TIMER_WATCH: usize = 1;
 
-/// A point on the timeline, in Unix ms, with what it is called. Marks are
+/// What a stretch of the timeline is, which sets its colour.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    /// Nothing is due yet: grey.
+    Free,
+    /// The lock is close, or can no longer change: amber.
+    Window,
+    /// The PC is locked: red.
+    Locked,
+}
+
+/// A point on the timeline, in Unix ms, where a new stretch starts. Marks are
 /// labelled in the order given, and a label that would overlap one already
 /// drawn is left out, so the most important mark comes first. Pointing at a
 /// mark shows what it means in place of the labels.
 #[derive(Clone, PartialEq)]
 pub struct Mark {
     pub at: i64,
-    pub label: String,
-    /// The label and what the moment means.
+    /// What the moment is called, drawn above its time.
+    pub word: String,
+    pub time: String,
+    /// The word, the time and what the moment means.
     pub about: String,
+    /// The stretch that runs from here to the next mark.
+    pub starts: Tone,
 }
 
 /// A stretch of time with the present and the moments that matter.
@@ -67,6 +86,10 @@ pub struct Timeline {
     pub start: i64,
     pub end: i64,
     pub now: i64,
+    /// The present as the clock shows it, labelled "Now" while there is room.
+    pub now_time: String,
+    /// The stretch before the first mark.
+    pub before: Tone,
     pub marks: Vec<Mark>,
 }
 
@@ -91,6 +114,8 @@ struct State {
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
+    /// The times under the timeline.
+    font_time: HFONT,
     pressed: Option<usize>,
     /// The mark the pointer is on.
     hot_mark: Option<usize>,
@@ -112,7 +137,8 @@ const INK: (u8, u8, u8) = (0xF7, 0xF5, 0xF2);
 const INK_DIM: (u8, u8, u8) = (0xA8, 0xA2, 0x9C);
 const QUIET: (u8, u8, u8) = (0x90, 0x94, 0x9A);
 const AMBER: (u8, u8, u8) = (0xF4, 0xB2, 0x3E);
-const TRACK: (u8, u8, u8) = (0x3A, 0x36, 0x32);
+const FREE: (u8, u8, u8) = (0x6B, 0x66, 0x5F);
+const RED: (u8, u8, u8) = (0xE8, 0x56, 0x3F);
 const BUTTON: (u8, u8, u8) = (0x3A, 0x36, 0x32);
 const BUTTON_DOWN: (u8, u8, u8) = (0x2C, 0x29, 0x26);
 const BUTTON_HOT: (u8, u8, u8) = (0x58, 0x52, 0x4B);
@@ -122,7 +148,11 @@ fn c(colour: (u8, u8, u8)) -> COLORREF {
 }
 
 fn height(content: &Content) -> i32 {
-    let timeline = if content.timeline.is_some() { 46 } else { 0 };
+    let timeline = if content.timeline.is_some() {
+        TIMELINE_H
+    } else {
+        0
+    };
     let buttons = if content.buttons.is_empty() {
         0
     } else {
@@ -230,6 +260,7 @@ pub fn show(owner: HWND, anchor: HWND, content: Content) -> Option<HWND> {
             font_title: make_font(19, FW_SEMIBOLD.0 as i32),
             font_body: make_font(14, FW_NORMAL.0 as i32),
             font_small: make_font(12, FW_NORMAL.0 as i32),
+            font_time: make_font(13, FW_SEMIBOLD.0 as i32),
             pressed: None,
             hot_mark: None,
             hot_button: None,
@@ -327,118 +358,191 @@ unsafe fn label_width(hdc: HDC, font: HFONT, s: &str) -> i32 {
     size.cx
 }
 
-/// The bar from the start to the end of the timeline, filled up to now, with
-/// a tick and a label under it for each mark.
-unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent: COLORREF) {
+fn tone_colour(tone: Tone) -> (u8, u8, u8) {
+    match tone {
+        Tone::Free => FREE,
+        Tone::Window => AMBER,
+        Tone::Locked => RED,
+    }
+}
+
+/// `colour` faded most of the way into the card, for time already gone.
+fn faded(colour: (u8, u8, u8)) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16 * 3) / 5) as u8;
+    (
+        mix(colour.0, BG.0),
+        mix(colour.1, BG.1),
+        mix(colour.2, BG.2),
+    )
+}
+
+/// Horizontal position of the moment `at` on the timeline.
+fn timeline_x(line: &Timeline, at: i64) -> i32 {
     let (left, right) = (PAD, W - PAD);
     let span = (line.end - line.start).max(1) as f32;
-    let x_of = |at: i64| {
-        let share = ((at - line.start) as f32 / span).clamp(0.0, 1.0);
-        left + (share * (right - left) as f32).round() as i32
-    };
-    let bar = RECT {
-        left,
-        top: top + 6,
-        right,
-        bottom: top + 10,
-    };
-    fill(hdc, bar, c(TRACK));
-    fill(
-        hdc,
-        RECT {
-            right: x_of(line.now),
-            ..bar
-        },
-        accent,
-    );
-    for (i, mark) in line.marks.iter().enumerate() {
-        let x = x_of(mark.at);
-        let (tick, half) = match st.hot_mark {
-            Some(hot) if hot == i => (c(INK), 2),
-            Some(_) => (c(INK_DIM), 1),
-            None => (c(INK), 1),
+    let share = ((at - line.start) as f32 / span).clamp(0.0, 1.0);
+    left + (share * (right - left) as f32).round() as i32
+}
+
+/// The stretches between the marks, coloured by what they are and faded where
+/// the time has passed, with a dot at the present and the labels under them.
+unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32) {
+    let mut starts: Vec<(i64, Tone)> = line.marks.iter().map(|m| (m.at, m.starts)).collect();
+    starts.sort_by_key(|&(at, _)| at);
+    starts.insert(0, (line.start, line.before));
+    let now = timeline_x(line, line.now);
+    for (i, &(from, tone)) in starts.iter().enumerate() {
+        let to = starts.get(i + 1).map_or(line.end, |&(at, _)| at);
+        let left = timeline_x(line, from) + if i > 0 { 1 } else { 0 };
+        let right = timeline_x(line, to) - if to < line.end { 1 } else { 0 };
+        if right <= left {
+            continue;
+        }
+        let bar = RECT {
+            left,
+            top: top + 4,
+            right,
+            bottom: top + 12,
         };
+        if now > left {
+            fill(
+                hdc,
+                RECT {
+                    right: right.min(now),
+                    ..bar
+                },
+                c(faded(tone_colour(tone))),
+            );
+        }
+        if now < right {
+            fill(
+                hdc,
+                RECT {
+                    left: left.max(now),
+                    ..bar
+                },
+                c(tone_colour(tone)),
+            );
+        }
+    }
+    if let Some(mark) = st.hot_mark.and_then(|i| line.marks.get(i)) {
+        let x = timeline_x(line, mark.at);
         fill(
             hdc,
             RECT {
-                left: x - half,
-                top: top + 2 - half,
-                right: x + half,
-                bottom: top + 14 + half,
+                left: x - 1,
+                top: top + 1,
+                right: x + 1,
+                bottom: top + 15,
             },
-            tick,
+            c(INK),
         );
     }
-    match st.hot_mark.and_then(|i| line.marks.get(i)) {
-        Some(mark) => paint_label(hdc, st, &mark.about, x_of(mark.at), top, c(INK)),
-        None => {
-            let mut placed: Vec<(i32, i32)> = Vec::new();
-            for mark in &line.marks {
-                let x = x_of(mark.at);
-                let width = label_width(hdc, st.font_small, &mark.label).min(W - 8);
-                let l = (x - width / 2).clamp(4, W - 4 - width);
-                let r = l + width;
-                if placed.iter().any(|&(pl, pr)| l < pr + 8 && r + 8 > pl) {
-                    continue;
-                }
-                placed.push((l, r));
-                paint_label(hdc, st, &mark.label, x, top, c(INK_DIM));
-            }
-        }
-    }
-    let now = x_of(line.now);
-    let dot = CreateSolidBrush(accent);
-    let pen = CreatePen(PS_SOLID, 1, accent);
+    let dot = CreateSolidBrush(c(INK));
+    let pen = CreatePen(PS_SOLID, 2, c(BG));
     let old_brush = SelectObject(hdc, dot.into());
     let old_pen = SelectObject(hdc, pen.into());
-    let _ = Ellipse(hdc, now - 5, top + 3, now + 5, top + 13);
+    let _ = Ellipse(hdc, now - 6, top + 2, now + 6, top + 14);
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(dot.into());
     let _ = DeleteObject(pen.into());
+
+    match st.hot_mark.and_then(|i| line.marks.get(i)) {
+        Some(mark) => paint_about(hdc, st, &mark.about, timeline_x(line, mark.at), top),
+        None => {
+            let now_label = ("Now", line.now_time.as_str(), INK_DIM, line.now);
+            let labels = line
+                .marks
+                .iter()
+                .map(|m| {
+                    let colour = if m.starts == Tone::Window {
+                        AMBER
+                    } else {
+                        INK_DIM
+                    };
+                    (m.word.as_str(), m.time.as_str(), colour, m.at)
+                })
+                .chain(std::iter::once(now_label));
+            let mut placed: Vec<(i32, i32)> = Vec::new();
+            for (word, time, colour, at) in labels {
+                let width = label_width(hdc, st.font_small, word)
+                    .max(label_width(hdc, st.font_time, time))
+                    .min(W - 8);
+                let l = timeline_x(line, at).clamp(4, W - 4 - width);
+                let r = l + width;
+                if placed
+                    .iter()
+                    .any(|&(pl, pr)| l < pr + LABEL_GAP && r + LABEL_GAP > pl)
+                {
+                    continue;
+                }
+                placed.push((l, r));
+                let how = DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS;
+                let row = |from: i32, to: i32| RECT {
+                    left: l,
+                    top: top + from,
+                    right: r + 1,
+                    bottom: top + to,
+                };
+                text(hdc, st.font_small, c(colour), word, row(16, 32), how);
+                text(hdc, st.font_time, c(INK), time, row(32, 50), how);
+            }
+        }
+    }
 }
 
-/// Draw a label under the timeline, centred on `x` as far as the card allows.
-unsafe fn paint_label(hdc: HDC, st: &State, s: &str, x: i32, top: i32, colour: COLORREF) {
+/// What a mark means, on one line under the timeline in place of the labels,
+/// centred on `x` as far as the card allows.
+unsafe fn paint_about(hdc: HDC, st: &State, s: &str, x: i32, top: i32) {
     let width = label_width(hdc, st.font_small, s).min(W - 8);
     let left = (x - width / 2).clamp(4, W - 4 - width);
     text(
         hdc,
         st.font_small,
-        colour,
+        c(INK),
         s,
         RECT {
             left,
-            top: top + 18,
+            top: top + 16,
             right: left + width + 1,
-            bottom: top + 36,
+            bottom: top + 32,
         },
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 }
 
-/// The mark the pointer is on: the nearest within a few pixels of it, while
-/// the pointer is on the timeline.
+/// The mark the pointer is on, while it is on the timeline: the nearest within
+/// a few pixels, or else the one that starts the stretch under the pointer.
 fn mark_at(st: &State, lparam: LPARAM) -> Option<usize> {
     let line = st.content.timeline.as_ref()?;
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let top = timeline_top(&st.content);
-    if y < top - 6 || y >= top + 36 {
+    if y < top - 6 || y >= top + TIMELINE_H {
         return None;
     }
-    let (left, right) = (PAD, W - PAD);
-    let span = (line.end - line.start).max(1) as f32;
+    let near = line
+        .marks
+        .iter()
+        .enumerate()
+        .map(|(i, mark)| (i, (timeline_x(line, mark.at) - x).abs()))
+        .filter(|&(_, distance)| distance <= 8)
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(i, _)| i);
+    near.or_else(|| stretch_at(line, x))
+}
+
+/// The mark that starts the stretch under `x`, if a mark starts it.
+fn stretch_at(line: &Timeline, x: i32) -> Option<usize> {
+    if !(PAD..=W - PAD).contains(&x) {
+        return None;
+    }
     line.marks
         .iter()
         .enumerate()
-        .map(|(i, mark)| {
-            let share = ((mark.at - line.start) as f32 / span).clamp(0.0, 1.0);
-            let mx = left + (share * (right - left) as f32).round() as i32;
-            (i, (mx - x).abs())
-        })
-        .filter(|&(_, distance)| distance <= 8)
-        .min_by_key(|&(_, distance)| distance)
+        .filter(|(_, mark)| timeline_x(line, mark.at) <= x)
+        .max_by_key(|(_, mark)| mark.at)
         .map(|(i, _)| i)
 }
 
@@ -531,7 +635,7 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
         );
     }
     if let Some(line) = &st.content.timeline {
-        paint_timeline(hdc, st, line, timeline_top(&st.content), accent);
+        paint_timeline(hdc, st, line, timeline_top(&st.content));
     }
     let count = st.content.buttons.len();
     for (i, label) in st.content.buttons.iter().enumerate() {
@@ -705,6 +809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = DeleteObject(st.font_title.into());
             let _ = DeleteObject(st.font_body.into());
             let _ = DeleteObject(st.font_small.into());
+            let _ = DeleteObject(st.font_time.into());
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
