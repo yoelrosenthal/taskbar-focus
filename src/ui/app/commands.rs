@@ -115,10 +115,17 @@ impl App {
             }
             Command::PostponeLock(minutes) => {
                 let events = self.orch.postpone_lock(None, *minutes);
-                self.finish(events, quiet, |app| app.lock_line())
+                let reply = self.finish(events, quiet, |app| app.lock_line());
+                self.lock_saved(reply)
             }
-            Command::SkipLock => self.skip_lock_from_cli(quiet),
-            Command::EndLockedPeriod => self.end_period_from_cli(quiet),
+            Command::SkipLock => {
+                let reply = self.skip_lock_from_cli(quiet);
+                self.lock_saved(reply)
+            }
+            Command::EndLockedPeriod => {
+                let reply = self.end_period_from_cli(quiet);
+                self.lock_saved(reply)
+            }
             Command::OpenSettings => {
                 self.open_settings();
                 Reply::ok("Settings window open")
@@ -203,6 +210,18 @@ impl App {
         }
     }
 
+    /// `reply` to a PC lock command, turned into a failure when the lock state
+    /// could not be saved, since the change would not survive a restart.
+    fn lock_saved(&self, reply: Reply) -> Reply {
+        if reply.code != exit::OK || !self.orch.lock_unsaved() {
+            return reply;
+        }
+        Reply::refused(format!(
+            "{}\nThe PC lock state could not be saved, so this is forgotten if the app restarts.",
+            reply.text
+        ))
+    }
+
     fn skip_lock_from_cli(&mut self, quiet: bool) -> Reply {
         match self.orch.lock_status() {
             Status::Late { .. } => {
@@ -268,10 +287,19 @@ impl App {
                 }
             }
         };
-        if weakens_strict(&self.orch.config, &changed) && !self.confirm_strict_change(key, value) {
+        if config_keys::weakens_strict(&self.orch.config, &changed)
+            && !self.confirm_strict_change(key, value)
+        {
             return Reply::refused("Kept the strict setting.");
         }
-        let deferred = self.apply_config_quietly(changed);
+        let deferred = match self.apply_config_quietly(changed) {
+            Ok(deferred) => deferred,
+            Err(e) => {
+                return Reply::refused(format!(
+                    "Settings not saved. The change applies until the app closes. {e}"
+                ))
+            }
+        };
         let mut text = config_keys::describe(&self.orch.config, key, &also);
         if deferred {
             text.push_str(
@@ -427,19 +455,6 @@ impl App {
             self.mini_hwnd.is_some(),
         )
     }
-}
-
-/// Whether going from `before` to `after` turns strict focus off, or changes
-/// a strict lock day in any way: turning it off, making it not strict, or
-/// moving its time.
-fn weakens_strict(before: &crate::config::Config, after: &crate::config::Config) -> bool {
-    if before.behavior.strict_focus && !after.behavior.strict_focus {
-        return true;
-    }
-    (0..7).any(|d| {
-        let was = before.lock.day(d);
-        was.enabled && was.strict && after.lock.day(d) != was
-    })
 }
 
 /// `s` as a JSON string.

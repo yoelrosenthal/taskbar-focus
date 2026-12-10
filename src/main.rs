@@ -98,7 +98,7 @@ fn main() {
     if command == Command::Quit {
         return;
     }
-    if sink == Sink::Redirected {
+    if output::any_redirected() {
         drop(mutex);
         std::process::exit(start_detached(&command, sink));
     }
@@ -260,6 +260,18 @@ fn setting_without_app(command: &Command, sink: Sink) -> i32 {
                 Ok(c) => c,
                 Err(e) => return usage(e),
             };
+            if config_keys::weakens_strict(&config, &changed) {
+                output::err(
+                    sink,
+                    &format!(
+                        "Not changed: {key} loosens a strict setting, and only the \
+                         running app can ask you on screen first. Start it, then run \
+                         this again.\n  taskbar-focus.exe"
+                    ),
+                    true,
+                );
+                return exit::REFUSED;
+            }
             if let Err(e) = changed.save() {
                 output::err(sink, &format!("Settings not saved. {e}"), true);
                 return exit::REFUSED;

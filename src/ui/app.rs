@@ -1539,27 +1539,33 @@ impl App {
 
     /// Called by the settings window when the user saves.
     pub fn apply_config(&mut self, new: Config) {
-        if self.apply_config_quietly(new) {
-            self.notices.push_back((
+        match self.apply_config_quietly(new) {
+            Ok(false) => {}
+            Ok(true) => self.notices.push_back((
                 "Some changes start later".into(),
                 "The coming lock is past its cutoff, so some of your changes to it, \
                  such as a new time, start with the lock after it. Everything else \
                  applies now."
                     .into(),
-            ));
+            )),
+            Err(e) => self.notices.push_back((
+                "Settings not saved".into(),
+                format!("Your changes apply until the app closes. {e}"),
+            )),
         }
     }
 
     /// Save and apply new settings. True when a change to the coming lock
-    /// starts only with the lock after it.
-    fn apply_config_quietly(&mut self, new: Config) -> bool {
+    /// starts only with the lock after it; an error when the file could not
+    /// be written, though the settings still apply until the app closes.
+    fn apply_config_quietly(&mut self, new: Config) -> std::io::Result<bool> {
         let deferred = self.orch.replace_config(new);
-        let _ = self.orch.config.save();
+        let saved = self.orch.config.save();
         self.register_hotkeys();
         self.sync_mini_window();
         self.last_visual = None;
         self.refresh();
-        deferred
+        saved.map(|()| deferred)
     }
 
     pub fn config(&self) -> &Config {

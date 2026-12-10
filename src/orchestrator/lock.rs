@@ -369,6 +369,12 @@ impl Orchestrator {
         (moment().tick - at < FLASH_FOR).then_some(flash)
     }
 
+    /// The last attempt to save the lock state failed, so a change to it would
+    /// be forgotten if the app restarted.
+    pub fn lock_unsaved(&self) -> bool {
+        self.lock.save_failed.is_some()
+    }
+
     /// A strict lock's cutoff has passed and its locked period has not ended,
     /// so the app may not be closed and the timer window may not be hidden.
     pub fn strict_in_force(&self) -> bool {

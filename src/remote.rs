@@ -11,14 +11,17 @@ use std::cell::RefCell;
 use std::sync::Once;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, IsWindow,
-    MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage,
-    HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WM_COPYDATA, WNDCLASSW,
-    WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW,
+    SendMessageW, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE,
+    WM_COPYDATA, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::cli::{exit, Command, WILL_ANSWER};
@@ -91,25 +94,55 @@ pub fn wait_until_running(limit: std::time::Duration) -> bool {
     false
 }
 
+/// Wait for the answer, or for the process behind `target` to end. The
+/// process is watched rather than the window, as a window handle can be
+/// reused once its window is gone.
 fn wait_for_answer(target: HWND) -> Sent {
-    loop {
+    let process = app_process(target);
+    let closed = || match process {
+        Some(h) => unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 },
+        None => unsafe { !IsWindow(Some(target)).as_bool() },
+    };
+    let outcome = loop {
         if let Some((code, text)) = ANSWER.with(|a| a.borrow_mut().take()) {
-            return Sent::Answered(code, text);
+            break Sent::Answered(code, text);
         }
-        if !unsafe { IsWindow(Some(target)) }.as_bool() {
-            return Sent::Answered(
+        if closed() {
+            break Sent::Answered(
                 exit::REFUSED,
                 format!("{} closed before answering.", crate::APP_NAME),
             );
         }
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
+            let handles: &[HANDLE] = match &process {
+                Some(h) => std::slice::from_ref(h),
+                None => &[],
+            };
+            MsgWaitForMultipleObjects(Some(handles), false, 250, QS_ALLINPUT);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+    };
+    if let Some(h) = process {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    outcome
+}
+
+/// A handle to wait on for the process that owns `window` to end.
+fn app_process(window: HWND) -> Option<HANDLE> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()
     }
 }
 

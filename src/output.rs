@@ -90,26 +90,42 @@ pub fn err(sink: Sink, text: &str, or_box: bool) {
     write(sink, STD_ERROR_HANDLE, text, or_box);
 }
 
+/// Whether standard output or standard error goes to a file or a pipe, which
+/// the caller reads until every process holding it has closed it.
+pub fn any_redirected() -> bool {
+    unsafe { redirected(STD_OUTPUT_HANDLE).is_some() || redirected(STD_ERROR_HANDLE).is_some() }
+}
+
+/// Each stream goes where it was sent: a redirected stream to its file or
+/// pipe, an error to standard output when only that is redirected, and
+/// anything else to the console. A failed write to a file or pipe is dropped,
+/// as a message box there would hold up the script reading it.
 fn write(sink: Sink, which: STD_HANDLE, text: &str, or_box: bool) {
+    use std::io::Write;
     if text.is_empty() {
         return;
     }
-    let written = unsafe {
-        match sink {
-            Sink::Redirected => {
-                use std::io::Write;
-                let line = format!("{text}\r\n");
-                match redirected(which).is_some() && which == STD_ERROR_HANDLE {
-                    true => std::io::stderr().write_all(line.as_bytes()).is_ok(),
-                    false => std::io::stdout().write_all(line.as_bytes()).is_ok(),
-                }
-            }
-            Sink::Console => to_console(text),
-            Sink::Nowhere => false,
+    let line = format!("{text}\r\n");
+    let target = unsafe {
+        match redirected(which) {
+            Some(_) => Some(which),
+            None if redirected(STD_OUTPUT_HANDLE).is_some() => Some(STD_OUTPUT_HANDLE),
+            None => None,
         }
     };
-    if !written && or_box {
-        message_box(text);
+    match target {
+        Some(STD_ERROR_HANDLE) => {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
+        Some(_) => {
+            let _ = std::io::stdout().write_all(line.as_bytes());
+        }
+        None => {
+            let shown = sink == Sink::Console && unsafe { to_console(text) };
+            if !shown && or_box {
+                message_box(text);
+            }
+        }
     }
 }
 

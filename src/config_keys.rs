@@ -78,13 +78,61 @@ pub fn set(
             "{key} takes a 24-hour time, not `{value}`\n  taskbar-focus.exe --set {key} 17:30"
         )));
     }
-    let changed = with_value(config, key, value)?;
+    let mut changed = with_value(config, key, value)?;
+    keep_active_preset(config, &mut changed, key)?;
     let before = list_file(config);
     let also = list_file(&changed)
         .into_iter()
         .filter(|(k, v)| k != key && before.iter().any(|(bk, bv)| bk == k && bv != v))
         .collect();
     Ok((changed, also))
+}
+
+/// After `presets.N.name` changes, the active preset follows its new name, and
+/// two presets may not share one.
+fn keep_active_preset(before: &Config, after: &mut Config, key: &str) -> Result<(), KeyError> {
+    let Some(index) = key
+        .strip_prefix("presets.")
+        .and_then(|rest| rest.strip_suffix(".name"))
+        .and_then(|n| n.parse::<usize>().ok())
+    else {
+        return Ok(());
+    };
+    let name = after.presets[index].name.trim().to_string();
+    if name.is_empty() {
+        return Err(KeyError(format!(
+            "{key} cannot be empty\n  taskbar-focus.exe --set {key} \"Deep Work\""
+        )));
+    }
+    let taken = after
+        .presets
+        .iter()
+        .enumerate()
+        .any(|(i, p)| i != index && p.name.trim() == name);
+    if taken {
+        return Err(KeyError(format!(
+            "another preset is already named {name}\n  Their names: taskbar-focus.exe --list-settings"
+        )));
+    }
+    if before.presets[index].name == before.active_preset {
+        after.active_preset = after.presets[index].name.clone();
+    }
+    Ok(())
+}
+
+/// Whether going from `before` to `after` loosens strict mode, which a command
+/// may do only once someone agrees on screen: strict focus switched off, or
+/// any change to the PC lock while a lock day is strict, since its time,
+/// cutoff, postponements and locked period all decide how strict it is.
+pub fn weakens_strict(before: &Config, after: &Config) -> bool {
+    if before.behavior.strict_focus && !after.behavior.strict_focus {
+        return true;
+    }
+    let strict_day = (0..7).any(|d| {
+        let day = before.lock.day(d);
+        day.enabled && day.strict
+    });
+    strict_day && before.lock != after.lock
 }
 
 /// What `--set` prints: the setting as it now is, then anything that changed
@@ -151,6 +199,15 @@ fn parse_like(old: &Value, key: &str, value: &str) -> Result<Value, KeyError> {
             .map(Value::Float)
             .map_err(|_| wrong("a number", "25")),
         Value::String(_) => Ok(Value::String(value.to_string())),
+        Value::Array(items) if !items.iter().all(Value::is_table) => {
+            let example = old.to_string().replace(' ', "");
+            format!("v = {value}")
+                .parse::<toml::Table>()
+                .ok()
+                .and_then(|mut t| t.remove("v"))
+                .filter(Value::is_array)
+                .ok_or_else(|| wrong("a list", &example))
+        }
         _ => Err(not_a_value(key)),
     }
 }
