@@ -76,6 +76,21 @@ pub fn send(command: &Command, wait: bool) -> Sent {
     outcome
 }
 
+/// Wait up to `limit` for a running instance to open its window.
+pub fn wait_until_running(limit: std::time::Duration) -> bool {
+    let class = crate::ui::wide(crate::ui::app::CLASS_MAIN);
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if let Ok(h) = unsafe { FindWindowW(class.as_pcwstr(), PCWSTR::null()) } {
+            if !h.is_invalid() {
+                return true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 fn wait_for_answer(target: HWND) -> Sent {
     loop {
         if let Some((code, text)) = ANSWER.with(|a| a.borrow_mut().take()) {

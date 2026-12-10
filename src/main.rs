@@ -84,7 +84,7 @@ fn main() {
         _ => {}
     }
 
-    let (already_running, _mutex) = acquire_single_instance();
+    let (already_running, mutex) = acquire_single_instance();
     if already_running {
         std::process::exit(forward(&command, sink));
     }
@@ -98,6 +98,11 @@ fn main() {
     if command == Command::Quit {
         return;
     }
+    if sink == Sink::Redirected {
+        drop(mutex);
+        std::process::exit(start_detached(&command, sink));
+    }
+    let _mutex = mutex;
 
     let first_run = config::is_first_run();
     let (config, config_lost) = config::Config::load_checked();
@@ -167,6 +172,42 @@ fn forward(command: &Command, sink: Sink) -> i32 {
     }
 }
 
+/// Start the app as a process of its own, then hand it `command` and print the
+/// outcome. Returns the exit code.
+///
+/// Used when our output goes to a pipe or a file: the caller waits for that
+/// to close, so running the app in this process would keep a PowerShell
+/// pipeline or a script waiting until the app exits.
+fn start_detached(command: &Command, sink: Sink) -> i32 {
+    output::stop_inheriting();
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    if let Err(e) = started {
+        output::err(sink, &format!("{APP_NAME} could not be started. {e}"), true);
+        return exit::REFUSED;
+    }
+    if !remote::wait_until_running(std::time::Duration::from_secs(20)) {
+        output::err(
+            sink,
+            &format!("{APP_NAME} was started but did not open its window."),
+            true,
+        );
+        return exit::REFUSED;
+    }
+    match command {
+        Command::Run => {
+            output::out(sink, &format!("{APP_NAME} started."), false);
+            exit::OK
+        }
+        _ => forward(command, sink),
+    }
+}
+
 /// `--list-settings`, `--get` and `--set` on the settings file, while the app
 /// is not running to apply them. Returns the exit code.
 fn setting_without_app(command: &Command, sink: Sink) -> i32 {
@@ -230,11 +271,18 @@ fn setting_without_app(command: &Command, sink: Sink) -> i32 {
     }
 }
 
-/// Holds the single-instance mutex open for the lifetime of the process.
-/// The handle is never read - owning it *is* the point, and Windows releases
-/// it when we exit.
-struct MutexGuard(#[allow(dead_code)] HANDLE);
+/// Holds the single-instance mutex open until dropped. Owning it *is* the
+/// point; it is dropped early only to let a detached app take over.
+struct MutexGuard(HANDLE);
 unsafe impl Send for MutexGuard {}
+
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
 
 fn acquire_single_instance() -> (bool, Option<MutexGuard>) {
     let name = ui::wide(ui::app::MUTEX_NAME);

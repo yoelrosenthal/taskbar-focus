@@ -7,14 +7,16 @@
 //! the program, and with no shell at all, as from a shortcut, only things the
 //! user asked to see are shown, in a message box.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HWND,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileType, FILE_GENERIC_WRITE, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE,
     OPEN_EXISTING,
 };
 use windows::Win32::System::Console::{
     AttachConsole, FreeConsole, GetConsoleWindow, GetStdHandle, WriteConsoleW,
-    ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
+    ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
 
@@ -49,6 +51,20 @@ pub fn release(sink: Sink) {
     if sink == Sink::Console {
         unsafe {
             let _ = FreeConsole();
+        }
+    }
+}
+
+/// Keep our standard handles out of any process we start, so a caller reading
+/// our output through a pipe sees it close when we exit.
+pub fn stop_inheriting() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            if let Ok(handle) = GetStdHandle(which) {
+                if !handle.is_invalid() && !handle.0.is_null() {
+                    let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                }
+            }
         }
     }
 }
