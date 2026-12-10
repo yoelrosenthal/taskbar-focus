@@ -156,13 +156,16 @@ fn keep_active_preset(before: &Config, after: &mut Config, key: &str) -> Result<
         .presets
         .iter()
         .enumerate()
-        .any(|(i, p)| i != index && p.name.trim() == name);
+        .any(|(i, p)| i != index && p.name.trim().eq_ignore_ascii_case(&name));
     if taken {
         return Err(KeyError(format!(
             "another preset is already named {name}\n  Their names: taskbar-focus.exe --list-settings"
         )));
     }
-    if before.presets[index].name == before.active_preset {
+    if before.presets[index]
+        .name
+        .eq_ignore_ascii_case(&before.active_preset)
+    {
         after.active_preset = after.presets[index].name.clone();
     }
     Ok(())
