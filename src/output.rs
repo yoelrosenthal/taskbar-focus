@@ -145,7 +145,8 @@ unsafe fn to_console(text: &str) -> bool {
     if handle.is_invalid() {
         return false;
     }
-    let wide: Vec<u16> = format!("{text}\r\n").encode_utf16().collect();
+    let lines = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let wide: Vec<u16> = format!("{lines}\r\n").encode_utf16().collect();
     let ok = WriteConsoleW(handle, &wide, None, None).is_ok();
     let _ = CloseHandle(handle);
     ok

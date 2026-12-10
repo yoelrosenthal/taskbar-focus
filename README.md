@@ -117,7 +117,7 @@ These work from any app. The tray menu also has a letter for each line.
 
 Everything in the tray menu, the timer window's card and the Settings window
 also works from a terminal or a script. Each command goes to the running app
-and prints what happened. A command that changes something starts the app
+and prints what happened. A timer, lock or window command starts the app
 first if it is closed.
 
 ```powershell
@@ -141,17 +141,19 @@ The exit code tells a script how the command went.
 | 2 | Mistyped. The message shows the right form. |
 | 3 | The app is not running. |
 
-Running a command twice is safe. A second `--pause` or `--skip-lock` says it
-is already done and exits with 0.
+Running a command twice is safe and exits with 0 both times. A second
+`--pause` leaves the timer paused, and a second `--skip-lock` says the lock is
+already skipped.
 
 Strict focus and strict lock days still ask on screen before they give way,
 and so does a `--set` that would loosen them. The command waits for your
 answer, and exits with 1 if you keep the setting.
 
-`--set` accepts the same values as the Settings window. When the app is
-closed, `--list-settings`, `--get` and `--set` read and write the settings
-file. You can change presets from the command line, but not add or remove
-them.
+`--set` accepts the same values as the Settings window and refuses a number
+outside its range. When the app is closed, `--list-settings`, `--get` and
+`--set` read and write the settings file without starting the app. Presets are
+numbered from 0, as `--list-settings` shows. You can change them from the
+command line, but not add or remove them.
 
 In PowerShell, pipe the output so the shell waits for the answer, as in
 `taskbar-focus --status | Out-String`. Redirecting with `>` captures nothing.

@@ -21,6 +21,11 @@ use crate::orchestrator::UiEvent;
 use crate::os::localtime::format_when;
 use crate::timer::{Phase, State};
 
+/// Why a command that changes a setting waits for the Settings window to
+/// close: saving it would put back what it showed when it opened.
+const SETTINGS_OPEN: &str =
+    "The Settings window is open and would save over this change. Close it first.";
+
 /// How a command went: an exit code from [`exit`] and the text to print.
 pub struct Reply {
     pub code: i32,
@@ -129,6 +134,9 @@ impl App {
             Command::OpenSettings => {
                 self.open_settings();
                 Reply::ok("Settings window open")
+            }
+            Command::ShowTimer | Command::HideTimer if self.settings_hwnd.is_some() => {
+                Reply::refused(SETTINGS_OPEN)
             }
             Command::ShowTimer => {
                 if !self.orch.config.display.mini_window {
@@ -259,9 +267,7 @@ impl App {
 
     fn set_from_cli(&mut self, key: &str, value: &str) -> Reply {
         if self.settings_hwnd.is_some() {
-            return Reply::refused(
-                "The Settings window is open and would save over this change. Close it first.",
-            );
+            return Reply::refused(SETTINGS_OPEN);
         }
         if key == START_WITH_WINDOWS {
             let Some(on) = config_keys::parse_bool(value) else {

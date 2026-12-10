@@ -32,6 +32,11 @@
 /// line and the settings folder keep the `taskbar-focus` spelling.
 pub const APP_NAME: &str = "Taskbar Focus";
 
+/// Set for the app started by [`start_detached`], which runs as the app with
+/// nowhere to print. Without it, a copy started from a console would see that
+/// console and start another copy in turn.
+const DETACHED: &str = "TASKBAR_FOCUS_DETACHED";
+
 mod audit;
 mod cli;
 mod clock;
@@ -55,7 +60,11 @@ use windows::Win32::System::Threading::CreateMutexW;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let sink = output::sink();
+    let detached = std::env::var_os(DETACHED).is_some();
+    let sink = match detached {
+        true => Sink::Nowhere,
+        false => output::sink(),
+    };
     let command = match cli::parse(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -98,7 +107,7 @@ fn main() {
     if command == Command::Quit {
         return;
     }
-    if output::any_redirected() {
+    if !detached && (sink == Sink::Console || output::any_redirected()) {
         drop(mutex);
         std::process::exit(start_detached(&command, sink));
     }
@@ -175,13 +184,16 @@ fn forward(command: &Command, sink: Sink) -> i32 {
 /// Start the app as a process of its own, then hand it `command` and print the
 /// outcome. Returns the exit code.
 ///
-/// Used when our output goes to a pipe or a file: the caller waits for that
-/// to close, so running the app in this process would keep a PowerShell
-/// pipeline or a script waiting until the app exits.
+/// Used whenever someone can read our output, so the command's outcome and
+/// exit code reach them as they would with the app already running. A caller
+/// reading a pipe or a file also waits for it to close, so running the app
+/// in this process would keep a PowerShell pipeline or a script waiting until
+/// the app exits.
 fn start_detached(command: &Command, sink: Sink) -> i32 {
     output::stop_inheriting();
     let started = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
+            .env(DETACHED, "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

@@ -1,8 +1,9 @@
 //! Settings by name, for `--list-settings`, `--get` and `--set`.
 //!
 //! A name is the path to a value in `config.toml`, such as
-//! `behavior.auto_start_break` or `lock.friday.time`; presets are numbered,
-//! as in `presets.1.focus_minutes`. A change is made on the TOML form of the
+//! `behavior.auto_start_break` or `lock.friday.time`; presets are numbered
+//! from 0 in the order `--list-settings` shows them, as in
+//! `presets.1.focus_minutes` for the second. A change is made on the TOML form of the
 //! settings and read back through the same code that loads the file, so a
 //! value the file would not accept is refused with the reason it gives.
 //! [`START_WITH_WINDOWS`] is the one name that is not in the file.
@@ -80,12 +81,59 @@ pub fn set(
     }
     let mut changed = with_value(config, key, value)?;
     keep_active_preset(config, &mut changed, key)?;
+    refuse_clamped(&changed, key, value)?;
+    check(&changed).map_err(|why| KeyError(format!("{key} not changed. {why}")))?;
     let before = list_file(config);
     let also = list_file(&changed)
         .into_iter()
         .filter(|(k, v)| k != key && before.iter().any(|(bk, bv)| bk == k && bv != v))
         .collect();
     Ok((changed, also))
+}
+
+/// Refuse a number outside the range the settings allow, rather than saving
+/// the nearest one in its place.
+fn refuse_clamped(changed: &Config, key: &str, value: &str) -> Result<(), KeyError> {
+    let Ok(wanted) = value.trim().parse::<i64>() else {
+        return Ok(());
+    };
+    match get(changed, key).ok().and_then(|v| v.parse::<i64>().ok()) {
+        Some(kept) if kept != wanted => Err(KeyError(format!(
+            "{key} cannot be {wanted}; the nearest allowed value is {kept}\n  \
+             taskbar-focus.exe --set {key} {kept}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// What the Settings window would refuse to save, named the way it names it.
+fn check(config: &Config) -> Result<(), String> {
+    for p in &config.presets {
+        let minutes = [p.focus_minutes, p.short_break_minutes, p.long_break_minutes];
+        if minutes.iter().any(|m| !m.is_finite() || *m <= 0.0) {
+            return Err(format!(
+                "Every length in preset \"{}\" needs a number of minutes greater than zero.",
+                p.name
+            ));
+        }
+        if p.sessions_before_long_break == 0 {
+            return Err(format!(
+                "Preset \"{}\" needs at least one session before a long break.",
+                p.name
+            ));
+        }
+    }
+    for (name, keys) in [
+        ("hotkeys.toggle", &config.hotkeys.toggle),
+        ("hotkeys.skip", &config.hotkeys.skip),
+    ] {
+        if !keys.trim().is_empty() && crate::ui::hotkeys::parse(keys).is_none() {
+            return Err(format!(
+                "{name} needs Ctrl, Alt, Shift or Win with a key, such as Ctrl+Alt+F, or nothing."
+            ));
+        }
+    }
+    crate::ui::shortcuts::validate(&config.shortcuts)
 }
 
 /// After `presets.N.name` changes, the active preset follows its new name, and
