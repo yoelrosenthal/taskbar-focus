@@ -7,7 +7,7 @@
 use std::sync::Once;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -45,17 +45,30 @@ fn alpha(ms: i64) -> u8 {
     (done * DARKEST).round() as u8
 }
 
+/// Whether `layers` still cover exactly the monitors in `monitors`.
+unsafe fn covers(layers: &[HWND], monitors: &[RECT]) -> bool {
+    layers.len() == monitors.len()
+        && layers.iter().zip(monitors).all(|(&hwnd, bounds)| {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).is_ok() && r == *bounds
+        })
+}
+
 /// Darken every monitor for `ms` left before the lock, creating the layers if
-/// they are not up yet. A failure to create them is logged once and the lock
-/// goes ahead without them.
-pub fn show(owner: HWND, layers: &mut Vec<HWND>, ms: i64) {
+/// they are not up yet or the monitors have changed since. Returns whether it
+/// created them, so whatever must stay above them can be raised again. A
+/// failure to create them is logged once and the lock goes ahead without them.
+pub fn show(owner: HWND, layers: &mut Vec<HWND>, ms: i64) -> bool {
     unsafe {
-        if layers.is_empty() {
+        let monitors = crate::ui::alert::monitor_bounds(owner);
+        let created = !covers(layers, &monitors);
+        if created {
+            hide(layers);
             register_class();
             let Ok(instance) = GetModuleHandleW(None) else {
-                return;
+                return false;
             };
-            for bounds in crate::ui::alert::monitor_bounds(owner) {
+            for bounds in monitors {
                 let hwnd = CreateWindowExW(
                     WS_EX_TOPMOST
                         | WS_EX_TOOLWINDOW
@@ -89,6 +102,7 @@ pub fn show(owner: HWND, layers: &mut Vec<HWND>, ms: i64) {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha(ms), LWA_ALPHA);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        created
     }
 }
 

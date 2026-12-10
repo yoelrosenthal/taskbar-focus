@@ -241,7 +241,8 @@ impl Orchestrator {
                     Some(m),
                 ) if left > 0 && !postpone_lengths(postpone_minutes).contains(&m) => {
                     format!(
-                        "It can be postponed by 5, 10, ... up to {postpone_minutes} min, not {m}."
+                        "It can be postponed by {} min, not {m}.",
+                        lengths_in_words(&postpone_lengths(postpone_minutes))
                     )
                 }
                 _ => self.why_not_adjustable(),
@@ -386,5 +387,17 @@ impl Orchestrator {
             "Exit is not available",
             "A strict lock is in force. Exit returns when its locked period ends.",
         ))
+    }
+}
+
+/// Postponement lengths as a notice says them: "5 or 7", "5, 10 or 15", and
+/// "5, 10, ... or 240" once there are more than four.
+fn lengths_in_words(lengths: &[i64]) -> String {
+    let words: Vec<String> = lengths.iter().map(i64::to_string).collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second, .., last] if words.len() > 4 => format!("{first}, {second}, ... or {last}"),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
     }
 }

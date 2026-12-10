@@ -51,12 +51,22 @@ pub struct Line {
 }
 
 thread_local! {
-    static OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The list that is open, as a raw window handle.
+    static OPEN: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
 /// A list is open, so a card it came from must stay open too.
 pub fn is_open() -> bool {
-    OPEN.with(Cell::get)
+    OPEN.with(Cell::get).is_some()
+}
+
+/// Close the open list without a choice, as when a lock is due.
+pub fn cancel() {
+    if let Some(raw) = OPEN.with(Cell::get) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_DISMISS, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 struct State {
@@ -196,7 +206,7 @@ pub fn choose(owner: HWND, button: RECT, lines: Vec<Line>) -> Option<i64> {
             &border as *const _ as *const _,
             std::mem::size_of_val(&border) as u32,
         );
-        OPEN.with(|o| o.set(true));
+        OPEN.with(|o| o.set(Some(hwnd.0 as isize)));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         SetTimer(Some(hwnd), TIMER_WATCH, WATCH_MS, None);
@@ -220,7 +230,7 @@ pub fn choose(owner: HWND, button: RECT, lines: Vec<Line>) -> Option<i64> {
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
-        OPEN.with(|o| o.set(false));
+        OPEN.with(|o| o.set(None));
         let chosen = (*st).chosen;
         free(st);
         chosen
@@ -405,7 +415,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP => {
             let (x, y) = point(lparam);
             let at = row_at(st, x, y);
-            if at.is_some() && at == st.pressed.take() {
+            let pressed = st.pressed.take();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            if at.is_some() && at == pressed {
                 let minutes = at.map(|i| st.lines[i].minutes);
                 finish(st, minutes);
             }

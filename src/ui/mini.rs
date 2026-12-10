@@ -801,6 +801,7 @@ fn lock_view(
     };
     if let (Some(Flash::Postponed { lock }), true) = (flash, v.show_chip) {
         v.texts = time_texts(Some("Lock"), lock);
+        v.fit.0 = v.texts.first().map(|t| widest(t));
         v.keep_phase = false;
     }
     Some(v)
@@ -825,6 +826,14 @@ struct ChipMetrics {
     gap: i32,
     lock_w: i32,
     lock_h: i32,
+}
+
+/// Where the clock starts in the stacked layout: below the label, and below
+/// the lock chip, `chip_h` tall, when there is one.
+fn stacked_clock_top(h: i32, chip_h: Option<i32>) -> i32 {
+    let label_top = (h as f32 * 0.06) as i32;
+    let below_chip = chip_h.map_or(0, |c| label_top + c + 2);
+    ((h as f32 * 0.24) as i32).max(below_chip)
 }
 
 fn chip_metrics(chip_px: i32) -> ChipMetrics {
@@ -1263,11 +1272,13 @@ unsafe fn render(mem: HDC, w: i32, h: i32, view: &View, fonts: &mut Fonts) {
         fonts.release();
         let natural_icon = icon_size(w, h - bar_h, stacked);
         if stacked {
-            let avail_h = (h - bar_h - (h as f32 * 0.22) as i32).max(8);
-            fonts.font = fit_font(mem, &time, avail_h, (w - pad_x * 2).max(8), 600);
             let small_px = ((h as f32 * 0.15) as i32).clamp(10, 20);
+            let chip_px = small_px.max(11);
+            let top = stacked_clock_top(h, lock.map(|_| chip_metrics(chip_px).h));
+            let avail_h = (h - bar_h - top + 2).max(8);
+            fonts.font = fit_font(mem, &time, avail_h, (w - pad_x * 2).max(8), 600);
             fonts.font_small = make_font(small_px, 400);
-            fonts.chip_px = small_px.max(11);
+            fonts.chip_px = chip_px;
             fonts.font_chip = make_chip_font(fonts.chip_px);
             let need = lock.map(|l| room_needed(mem, fonts, &chip_metrics(fonts.chip_px), l));
             fonts.icon =
@@ -1375,7 +1386,7 @@ unsafe fn render(mem: HDC, w: i32, h: i32, view: &View, fonts: &mut Fonts) {
             accent,
             RECT {
                 left: pad_x,
-                top: (h as f32 * 0.24) as i32,
+                top: stacked_clock_top(h, lock.map(|_| chip_m.h)),
                 right: w - pad_x,
                 bottom: h - bar_h,
             },

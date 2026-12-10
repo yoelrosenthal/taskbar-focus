@@ -549,6 +549,7 @@ impl App {
     fn lock_is_due(&mut self) {
         self.lock_due = Some(unsafe { GetTickCount64() });
         crate::ui::confirm::cancel();
+        crate::ui::postpone_list::cancel();
         unsafe {
             let _ = EndMenu();
             if let Some(settings) = self.settings_hwnd {
@@ -623,9 +624,7 @@ impl App {
     fn sync_lock_dim(&mut self) {
         match self.orch.lock_due_in() {
             Some(ms) if ms <= crate::ui::lock_dim::FADE_MS => {
-                let fresh = self.lock_dim.is_empty();
-                crate::ui::lock_dim::show(self.hwnd, &mut self.lock_dim, ms);
-                if fresh {
+                if crate::ui::lock_dim::show(self.hwnd, &mut self.lock_dim, ms) {
                     let above = self.lock_card.as_ref().map(|(h, _)| *h);
                     for hwnd in above.into_iter().chain(self.mini_hwnd) {
                         crate::ui::mini::set_topmost(hwnd, true);

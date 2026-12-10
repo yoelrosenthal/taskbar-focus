@@ -102,8 +102,10 @@ pub fn format_instant(wall: i64) -> String {
     format_time(ClockTime((local / MINUTE) as u16))
 }
 
-/// The time of day at an instant without the AM or PM marker, which the
-/// compact window has no room for.
+/// The time of day at an instant without the AM or PM marker. The compact
+/// window has no room for it, and the hover card's timeline and the lists of
+/// postponement lengths show times next to a full one, such as the lock time
+/// in the card's title, that already gives the half of the day.
 pub fn format_bare(wall: i64) -> String {
     let time = format_instant(wall);
     match day_halves() {

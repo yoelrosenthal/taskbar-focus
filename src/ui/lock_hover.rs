@@ -375,7 +375,7 @@ unsafe fn paint_timeline(hdc: HDC, st: &State, line: &Timeline, top: i32, accent
             let mut placed: Vec<(i32, i32)> = Vec::new();
             for mark in &line.marks {
                 let x = x_of(mark.at);
-                let width = label_width(hdc, st.font_small, &mark.label);
+                let width = label_width(hdc, st.font_small, &mark.label).min(W - 8);
                 let l = (x - width / 2).clamp(4, W - 4 - width);
                 let r = l + width;
                 if placed.iter().any(|&(pl, pr)| l < pr + 8 && r + 8 > pl) {
