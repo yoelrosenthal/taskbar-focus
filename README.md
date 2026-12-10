@@ -33,10 +33,10 @@ or run `cargo install taskbar-focus`.
 
 ## Using it
 
-Taskbar Focus lives next to the clock. Click the ring to start or pause, and
-right-click for everything else.
+The Taskbar Focus icon is next to the clock. Click the ring to start or
+pause, and right-click for everything else.
 
-![Tray menu during a focus session, with pause, stop, presets and today's PC lock](docs/images/tray-menu.png)
+![Tray menu during a focus session, with today's lock time at the top and the Postpone lock submenu open](docs/images/tray-menu.png)
 
 The ring is red during focus, green during a break and grey when idle. The
 crossed-out bell means notifications are muted.
@@ -62,23 +62,47 @@ timer window and all keyboard shortcuts.
 
 ## PC lock
 
-Taskbar Focus can lock the PC at a set time, so the working day really ends.
-Pick the days and times in **Settings → PC lock**.
+Taskbar Focus can lock the PC at a set time on the days you choose. Set the
+days and times in **Settings → PC lock**.
 
 ![PC lock settings with a 5:45 PM lock on weekdays](docs/images/settings-lock.png)
 
-You get a warning before the lock, and can postpone it or skip today until the
-cutoff, 30 minutes before. **Postpone** adds 30 minutes, and its arrow offers
-shorter postponements in 5-minute steps, each with the lock time it gives; each one counts toward the two allowed
-per day. After the lock, unlocking within 15 minutes locks the
-PC again. On a **Strict** day you also can't exit the app or end the locked
-period early. Signing out, shutting down and your password always work.
+### Before the lock
 
-![Warning that the PC locks at 1:04 PM, with Postpone 30 min and Dismiss](docs/images/lock-warning.png)
+The cutoff is 30 minutes before the lock. Until then you can postpone the lock
+or skip today, and 10 minutes before the cutoff a warning opens in the middle
+of the screen. **Postpone** adds 30 minutes. Its arrow lists shorter
+postponements in 5-minute steps, each with the lock time it gives. You get two
+postponements a day, whatever their length.
 
-On a lock day the timer window shows the lock beside the clock and turns
-amber in the last minute. Rest the pointer on it to see the details and to
-postpone or skip.
+![Lock warning with the Postpone list open, showing 5 to 30 minutes and the lock time each gives](docs/images/lock-warning.png)
+
+The tray menu shows the lock time on its first line and has the same
+actions.
+
+### In the timer window
+
+On a lock day the timer window shows the lock time next to the clock. Near the
+cutoff it turns amber and counts down to the cutoff. In the last minute the
+whole window turns amber and counts the seconds, and in the last 10 seconds the
+screen darkens. Clicks still go through.
+
+![The timer window three times: lock at 1:11, cutoff in 6 minutes, and 48 seconds before the lock](docs/images/timer-lock.png)
+
+Rest the pointer on the timer window to open a card with the lock time, the
+cutoff, the postponements left and a timeline. Before the cutoff it also has
+**Postpone** and **Skip today**.
+
+![Card above the timer window with the lock time, a timeline, and Postpone and Skip today buttons](docs/images/lock-hover.png)
+
+### After the lock
+
+If you unlock within 15 minutes, the PC locks again after a 10-second warning.
+On a normal day the tray menu can end this locked period early.
+
+On a **Strict** day you can't exit the app or end the locked period early, and
+after the cutoff you can't hide the timer window. Signing out, shutting down
+and your password always work.
 
 The lock only happens while the app is running, so turn on **Start with
 Windows**.
