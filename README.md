@@ -133,7 +133,8 @@ taskbar-focus --help                   # every command, with examples
 A command exits with 0 when it was done, 1 when it was refused (the reason is
 printed: past the cutoff, a strict lock in force), 2 for a mistyped command
 and 3 when the app is not running. Strict focus and strict locks still ask on
-screen, and the command waits for your answer. `--set` follows the same rules
+screen, as does a `--set` that would loosen them, and the command waits for
+your answer. `--set` follows the same rules
 as the Settings window, and works on the settings file when the app is
 closed.
 

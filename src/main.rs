@@ -108,6 +108,7 @@ fn main() {
         timer::Timer::new()
     };
 
+    output::release(sink);
     audit::log_start(config.dnd.enabled);
 
     if let Some(outcome) = os::dnd::recover_if_needed() {
@@ -142,12 +143,13 @@ fn forward(command: &Command, sink: Sink) -> i32 {
             }
             code
         }
-        Sent::Delivered if asks => {
+        Sent::Delivered if wait => {
             output::err(
                 sink,
                 &format!(
-                    "The running {APP_NAME} is an older version that does not answer. \
-                     Restart it: taskbar-focus.exe --quit, then taskbar-focus.exe"
+                    "The running {APP_NAME} is an older version that cannot say how a \
+                     command went, or knows no such command. Restart it: \
+                     taskbar-focus.exe --quit, then taskbar-focus.exe"
                 ),
                 true,
             );
@@ -213,7 +215,7 @@ fn setting_without_app(command: &Command, sink: Sink) -> i32 {
             }
         }
         Command::SetSetting(key, value) => {
-            let changed = match config_keys::set(&config, key, value) {
+            let (changed, also) = match config_keys::set(&config, key, value) {
                 Ok(c) => c,
                 Err(e) => return usage(e),
             };
@@ -221,8 +223,7 @@ fn setting_without_app(command: &Command, sink: Sink) -> i32 {
                 output::err(sink, &format!("Settings not saved. {e}"), true);
                 return exit::REFUSED;
             }
-            let now = config_keys::get(&changed, key).unwrap_or_default();
-            output::out(sink, &format!("{key} = {now}"), false);
+            output::out(sink, &config_keys::describe(&changed, key, &also), false);
             exit::OK
         }
         _ => exit::OK,

@@ -20,10 +20,7 @@ pub struct KeyError(pub String);
 
 /// Every setting as `(name, value)`, the value written as in the file.
 pub fn list(config: &Config) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Ok(root) = Value::try_from(config) {
-        flatten("", &root, &mut out);
-    }
+    let mut out = list_file(config);
     out.push((
         START_WITH_WINDOWS.into(),
         crate::os::autostart::is_on().to_string(),
@@ -66,8 +63,51 @@ pub fn get(config: &Config, key: &str) -> Result<String, KeyError> {
 }
 
 /// `config` with `key` set to `value`, parsed as the kind of value already
-/// there. [`START_WITH_WINDOWS`] is not handled here.
-pub fn set(config: &Config, key: &str, value: &str) -> Result<Config, KeyError> {
+/// there, and any other setting that had to change with it, such as a warning
+/// kept within a shorter cutoff. [`START_WITH_WINDOWS`] is not handled here.
+pub fn set(
+    config: &Config,
+    key: &str,
+    value: &str,
+) -> Result<(Config, Vec<(String, String)>), KeyError> {
+    if key.starts_with("lock.")
+        && key.ends_with(".time")
+        && crate::lock::settings::ClockTime::from_file(value).is_none()
+    {
+        return Err(KeyError(format!(
+            "{key} takes a 24-hour time, not `{value}`\n  taskbar-focus.exe --set {key} 17:30"
+        )));
+    }
+    let changed = with_value(config, key, value)?;
+    let before = list_file(config);
+    let also = list_file(&changed)
+        .into_iter()
+        .filter(|(k, v)| k != key && before.iter().any(|(bk, bv)| bk == k && bv != v))
+        .collect();
+    Ok((changed, also))
+}
+
+/// What `--set` prints: the setting as it now is, then anything that changed
+/// with it.
+pub fn describe(config: &Config, key: &str, also: &[(String, String)]) -> String {
+    let mut lines = vec![format!("{key} = {}", get(config, key).unwrap_or_default())];
+    lines.extend(
+        also.iter()
+            .map(|(k, v)| format!("Also changed to fit: {k} = {v}")),
+    );
+    lines.join("\n")
+}
+
+/// The settings in the file, without [`START_WITH_WINDOWS`].
+fn list_file(config: &Config) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(root) = Value::try_from(config) {
+        flatten("", &root, &mut out);
+    }
+    out
+}
+
+fn with_value(config: &Config, key: &str, value: &str) -> Result<Config, KeyError> {
     let mut root = Value::try_from(config).map_err(|e| KeyError(e.to_string()))?;
     let slot = find_mut(&mut root, key)?;
     *slot = parse_like(slot, key, value)?;

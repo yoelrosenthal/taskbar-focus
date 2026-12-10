@@ -79,12 +79,11 @@ impl App {
     /// Run a command from another instance, answering `reply_to` if it waits.
     pub(super) fn run_remote(&mut self, cmd: Command, reply_to: Option<HWND>) {
         let quiet = reply_to.is_some();
-        let quitting = cmd == Command::Quit && self.orch.exit_refusal().is_none();
         let reply = self.run_command(&cmd, quiet);
         if let Some(to) = reply_to {
             answer(to, &reply);
         }
-        if quitting {
+        if cmd == Command::Quit && reply.code == exit::OK {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -260,7 +259,7 @@ impl App {
                 Err(e) => Reply::refused(format!("Start with Windows not changed. {e}")),
             };
         }
-        let changed = match config_keys::set(&self.orch.config, key, value) {
+        let (changed, also) = match config_keys::set(&self.orch.config, key, value) {
             Ok(c) => c,
             Err(e) => {
                 return Reply {
@@ -269,15 +268,29 @@ impl App {
                 }
             }
         };
+        if weakens_strict(&self.orch.config, &changed) && !self.confirm_strict_change(key, value) {
+            return Reply::refused("Kept the strict setting.");
+        }
         let deferred = self.apply_config_quietly(changed);
-        let now = config_keys::get(&self.orch.config, key).unwrap_or_default();
-        let mut text = format!("{key} = {now}");
+        let mut text = config_keys::describe(&self.orch.config, key, &also);
         if deferred {
             text.push_str(
                 "\nThe coming lock is past its cutoff, so a change to it starts with the lock after it.",
             );
         }
         Reply::ok(text)
+    }
+
+    /// A command may not loosen strict mode without someone agreeing on screen,
+    /// as stopping strict focus or skipping a strict lock would ask.
+    fn confirm_strict_change(&mut self, key: &str, value: &str) -> bool {
+        self.ask(&crate::ui::confirm::Question {
+            eyebrow: "STRICT",
+            title: "Change a strict setting?",
+            body: &format!("A command asks to set {key} to {value}."),
+            keep: "Keep it",
+            action: "Change",
+        })
     }
 
     /// One line on the timer, as `--status` starts.
@@ -414,6 +427,19 @@ impl App {
             self.mini_hwnd.is_some(),
         )
     }
+}
+
+/// Whether going from `before` to `after` turns strict focus off, or changes
+/// a strict lock day in any way: turning it off, making it not strict, or
+/// moving its time.
+fn weakens_strict(before: &crate::config::Config, after: &crate::config::Config) -> bool {
+    if before.behavior.strict_focus && !after.behavior.strict_focus {
+        return true;
+    }
+    (0..7).any(|d| {
+        let was = before.lock.day(d);
+        was.enabled && was.strict && after.lock.day(d) != was
+    })
 }
 
 /// `s` as a JSON string.

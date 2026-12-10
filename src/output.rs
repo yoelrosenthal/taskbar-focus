@@ -13,8 +13,8 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::Console::{
-    AttachConsole, GetConsoleWindow, GetStdHandle, WriteConsoleW, ATTACH_PARENT_PROCESS,
-    STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
+    AttachConsole, FreeConsole, GetConsoleWindow, GetStdHandle, WriteConsoleW,
+    ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
 
@@ -41,6 +41,16 @@ pub fn sink() -> Sink {
         }
     }
     Sink::Nowhere
+}
+
+/// Let go of the parent's console before running as the app, so closing that
+/// window or pressing Ctrl+C there does not end the app with it.
+pub fn release(sink: Sink) {
+    if sink == Sink::Console {
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
 }
 
 /// The standard handle `which`, when it is a file or a pipe.
