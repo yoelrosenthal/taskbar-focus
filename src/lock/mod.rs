@@ -64,7 +64,7 @@ impl Session {
 /// Something the caller must do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Pause focus, release Do Not Disturb and lock the PC.
+    /// Reset the timer to idle, release Do Not Disturb and lock the PC.
     Lock,
     /// A lock took effect on a PC that was already locked.
     AlreadyLocked,
@@ -76,8 +76,6 @@ pub enum Effect {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
-    /// Do Not Disturb stays released until the timer is started or resumed.
-    pub dnd_suppressed: bool,
     /// The schedule as last accepted, so days whose cutoff passed while the app
     /// was closed are judged by the settings they had.
     accepted: LockSettings,
@@ -189,11 +187,6 @@ impl Engine {
 
     pub fn saved(&self) -> &Saved {
         &self.saved
-    }
-
-    pub fn set_dnd_suppressed(&mut self, on: bool) {
-        self.dirty |= self.saved.dnd_suppressed != on;
-        self.saved.dnd_suppressed = on;
     }
 
     /// Whether the state needs saving. Asking clears the flag.

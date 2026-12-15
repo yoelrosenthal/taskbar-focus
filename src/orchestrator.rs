@@ -340,7 +340,7 @@ impl Orchestrator {
     }
 
     fn should_engage_dnd(&self) -> bool {
-        if !self.config.dnd.enabled || self.lock.dnd_suppressed() {
+        if !self.config.dnd.enabled {
             return false;
         }
         match self.timer.state().phase() {
@@ -360,12 +360,6 @@ impl Orchestrator {
 
         let mut out = Vec::new();
         for e in &effects {
-            if matches!(
-                e,
-                Effect::Started(_) | Effect::Resumed(_) | Effect::WentIdle
-            ) {
-                self.lock.set_dnd_suppressed(false);
-            }
             match *e {
                 Effect::Started(Phase::Focus) => {
                     self.emit(

@@ -96,14 +96,6 @@ impl LockControl {
         }
     }
 
-    pub fn dnd_suppressed(&self) -> bool {
-        self.engine.saved().dnd_suppressed
-    }
-
-    pub fn set_dnd_suppressed(&mut self, on: bool) {
-        self.engine.set_dnd_suppressed(on);
-    }
-
     /// Save changed state, and a running period regularly.
     fn save(&mut self, out: &mut Vec<UiEvent>) {
         let tick = moment().tick;
@@ -185,12 +177,9 @@ impl Orchestrator {
         out
     }
 
-    /// Pause focus and release Do Not Disturb until focus is resumed by hand.
+    /// Reset the timer to idle and release Do Not Disturb.
     fn quiet_for_lock(&mut self) -> Vec<UiEvent> {
-        if self.timer.state().phase().is_some() {
-            self.lock.set_dnd_suppressed(true);
-        }
-        let mut out = self.apply(Cmd::Pause);
+        let mut out = self.apply(Cmd::Reset);
         out.push(UiEvent::CloseAlert);
         self.dnd_engage_after = None;
         self.request_dnd_release();

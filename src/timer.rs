@@ -132,6 +132,8 @@ pub enum Cmd {
     Resume,
     /// Abandon the current interval and go idle.
     Stop,
+    /// Abandon the current interval, clear the cycle count and go idle.
+    Reset,
     /// End the current interval early and move to whatever comes next.
     Skip,
     /// Advance time. The caller supplies elapsed time from a *monotonic* clock.
@@ -293,6 +295,21 @@ impl Timer {
                         phase,
                         completed: false,
                     });
+                    out.push(Effect::WentIdle);
+                }
+            }
+
+            Cmd::Reset => {
+                let had_cadence = self.completed_focus > 0;
+                self.completed_focus = 0;
+                if let Some(phase) = self.state.phase() {
+                    self.state = State::Idle;
+                    out.push(Effect::Ended {
+                        phase,
+                        completed: false,
+                    });
+                    out.push(Effect::WentIdle);
+                } else if had_cadence {
                     out.push(Effect::WentIdle);
                 }
             }
@@ -498,5 +515,72 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn reset_returns_active_or_paused_timer_to_idle_and_clears_cadence() {
+        let p = plan();
+        let cases = [
+            (
+                State::Running {
+                    phase: Phase::Focus,
+                    total: Duration::from_secs(60),
+                    remaining: Duration::from_secs(30),
+                },
+                Phase::Focus,
+                2,
+            ),
+            (
+                State::Paused {
+                    phase: Phase::Focus,
+                    total: Duration::from_secs(60),
+                    remaining: Duration::from_secs(30),
+                },
+                Phase::Focus,
+                3,
+            ),
+            (
+                State::Running {
+                    phase: Phase::ShortBreak,
+                    total: Duration::from_secs(20),
+                    remaining: Duration::from_secs(10),
+                },
+                Phase::ShortBreak,
+                1,
+            ),
+        ];
+
+        for (state, phase, completed) in cases {
+            let mut t = Timer::restore(state, completed);
+            let fx = t.update(Cmd::Reset, &p);
+            assert_eq!(*t.state(), State::Idle);
+            assert_eq!(t.completed_focus(), 0);
+            assert_eq!(
+                fx,
+                vec![
+                    Effect::Ended {
+                        phase,
+                        completed: false,
+                    },
+                    Effect::WentIdle,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn reset_from_idle_clears_cadence_and_is_idempotent() {
+        let p = plan();
+        let mut t = Timer::restore(State::Idle, 2);
+
+        let fx = t.update(Cmd::Reset, &p);
+        assert_eq!(*t.state(), State::Idle);
+        assert_eq!(t.completed_focus(), 0);
+        assert_eq!(fx, vec![Effect::WentIdle]);
+
+        let fx_again = t.update(Cmd::Reset, &p);
+        assert_eq!(*t.state(), State::Idle);
+        assert_eq!(t.completed_focus(), 0);
+        assert!(fx_again.is_empty());
     }
 }
