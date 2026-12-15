@@ -7,7 +7,7 @@ description = "A tiny Pomodoro/focus timer that lives in the Windows tray and to
 license = "MIT"
 repository = "https://github.com/yoelrosenthal/taskbar-focus"
 readme = "README.md"
-keywords = ["pomodoro", "focus", "windows", "tray", "timer"]
+keywords = ["pomodoro", "focus", "windows", "do-not-disturb", "timer"]
 categories = ["command-line-utilities", "date-and-time", "gui", "os::windows-apis"]
 
 # Everything `build.rs` needs must ship in the package, or `cargo install`
