@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/yoelrosenthal/taskbar-focus"
 readme = "README.md"
 keywords = ["pomodoro", "focus", "windows", "tray", "timer"]
-categories = ["command-line-utilities"]
+categories = ["command-line-utilities", "date-and-time", "gui", "os::windows-apis"]
 
 # Everything `build.rs` needs must ship in the package, or `cargo install`
 # produces a binary with no icon and no manifest. Listing the contents
