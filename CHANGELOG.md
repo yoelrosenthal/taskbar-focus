@@ -10,6 +10,15 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.9.1] - 2026-12-15
+
+### Fixed
+
+- migrate legacy lock-paused sessions and clear session.toml on idle reset
+- reset the Pomodoro timer to idle on PC lock
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.9.0...v0.9.1
+
 ## [0.9.0] - 2026-12-10
 
 ### Added
