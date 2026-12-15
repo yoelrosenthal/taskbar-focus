@@ -48,11 +48,11 @@ impl LockControl {
     /// Session notifications must already be registered.
     ///
     /// Settings that could not be read keep the schedule last accepted.
-    pub fn new(config: &mut Config, config_lost: bool) -> Self {
+    pub fn new(config: &mut Config, config_lost: bool) -> (Self, bool) {
         let loaded = crate::lock::store::load();
         let read_only = matches!(loaded, Loaded::Inaccessible);
         let mut waiting = Vec::new();
-        let saved = match loaded {
+        let mut saved = match loaded {
             Loaded::Ready(saved) => saved,
             Loaded::Damaged => {
                 waiting.push(notice(
@@ -69,6 +69,7 @@ impl LockControl {
                 Saved::default()
             }
         };
+        let legacy_lock_pause = std::mem::take(&mut saved.dnd_suppressed);
         if config_lost {
             config.lock = saved.accepted().clone();
             config.lock.clamp();
@@ -84,24 +85,19 @@ impl LockControl {
                 crate::audit::log(&line);
             }
         }
-        LockControl {
-            engine,
-            session: crate::os::lock::query(),
-            saved_at: now.tick,
-            save_failed: None,
-            read_only,
-            registered: true,
-            waiting,
-            flash: None,
-        }
-    }
-
-    pub fn dnd_suppressed(&self) -> bool {
-        self.engine.saved().dnd_suppressed
-    }
-
-    pub fn set_dnd_suppressed(&mut self, on: bool) {
-        self.engine.set_dnd_suppressed(on);
+        (
+            LockControl {
+                engine,
+                session: crate::os::lock::query(),
+                saved_at: now.tick,
+                save_failed: None,
+                read_only,
+                registered: true,
+                waiting,
+                flash: None,
+            },
+            legacy_lock_pause,
+        )
     }
 
     /// Save changed state, and a running period regularly.
@@ -185,12 +181,10 @@ impl Orchestrator {
         out
     }
 
-    /// Pause focus and release Do Not Disturb until focus is resumed by hand.
+    /// Reset the timer to idle and release Do Not Disturb.
     fn quiet_for_lock(&mut self) -> Vec<UiEvent> {
-        if self.timer.state().phase().is_some() {
-            self.lock.set_dnd_suppressed(true);
-        }
-        let mut out = self.apply(Cmd::Pause);
+        let mut out = self.apply(Cmd::Reset);
+        crate::session::clear();
         out.push(UiEvent::CloseAlert);
         self.dnd_engage_after = None;
         self.request_dnd_release();

@@ -104,9 +104,14 @@ impl Orchestrator {
     /// Session notifications must already be registered; see `os::lock`.
     ///
     /// `config_lost` means the settings file could not be used.
-    pub fn new(mut config: Config, config_lost: bool, timer: Timer, dnd: DndWorker) -> Self {
+    pub fn new(mut config: Config, config_lost: bool, mut timer: Timer, dnd: DndWorker) -> Self {
+        let (lock, legacy_lock_pause) = lock::LockControl::new(&mut config, config_lost);
+        if legacy_lock_pause {
+            timer = Timer::new();
+            session::clear();
+        }
         Orchestrator {
-            lock: lock::LockControl::new(&mut config, config_lost),
+            lock,
             config,
             timer,
             clock: Clock::new(),
@@ -340,7 +345,7 @@ impl Orchestrator {
     }
 
     fn should_engage_dnd(&self) -> bool {
-        if !self.config.dnd.enabled || self.lock.dnd_suppressed() {
+        if !self.config.dnd.enabled {
             return false;
         }
         match self.timer.state().phase() {
@@ -360,12 +365,6 @@ impl Orchestrator {
 
         let mut out = Vec::new();
         for e in &effects {
-            if matches!(
-                e,
-                Effect::Started(_) | Effect::Resumed(_) | Effect::WentIdle
-            ) {
-                self.lock.set_dnd_suppressed(false);
-            }
             match *e {
                 Effect::Started(Phase::Focus) => {
                     self.emit(

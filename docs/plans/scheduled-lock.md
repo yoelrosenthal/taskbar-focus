@@ -26,8 +26,8 @@ and only before a cutoff (30 minutes before the lock by default).
 | Skip | Cancels one day's lock before the cutoff. Asks for confirmation on a strict day |
 | Strict lock | After the cutoff, Exit and `--quit` are refused, the timer window cannot be hidden and is shown again if it was, and that day's lock stays fixed, including its strict switch, until the locked period ends. Every other change applies at once, and Save says so (Q29). Sign-out, shutdown and Task Manager are never blocked |
 | Normal day | Settings and Exit keep working after the cutoff |
-| Focus session | The lock pauses a running timer. It stays paused until resumed by hand |
-| Do Not Disturb | Released by the lock; resuming focus turns it back on |
+| Focus session | The lock resets any active timer to idle and clears the cycle count |
+| Do Not Disturb | Released by the lock when the timer returns to idle |
 | Locked period | 0 to 120 min, shared by all days; 0 locks once. It ends at a fixed time and keeps counting while asleep or off |
 | Early unlock | Shows "Locked until ..." for the relock delay, then locks again |
 | Start during a locked period | Treated as an early unlock: "Locked until ..." for the relock delay, then lock again (Q30, decided by the maintainer, replacing the 1-minute warning first released). Nothing is locked if the period ends within the delay. Each start gives the delay afresh, so restarting the app repeatedly postpones the relock by the delay each time |
@@ -150,11 +150,7 @@ switch is never touched; the README says it can still stop the app from starting
 ### Orchestrator and UI
 
 - `Orchestrator::tick` drives the lock engine; `UiEvent` gains lock variants.
-- Locking sends `Pause` directly and clears `alert_paused_timer`.
-- A PC lock explicitly requests the DND release, because pausing an
-  already paused timer has no effect and `apply` returns early. Suppression is
-  persisted until the timer starts or resumes and is restored before startup can
-  engage DND.
+- Locking sends `Reset` directly, clears `alert_paused_timer`, and requests DND release.
 - Lock overlays use their own window slot and a generalised card with up to two
   buttons. Countdown cards (early unlock, late return) have no dimmed
   area, because it would block every click during the countdown, and always
