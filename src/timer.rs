@@ -151,7 +151,7 @@ pub enum Effect {
     },
     Paused(Phase),
     Resumed(Phase),
-    /// Emitted when the machine settles in `Idle` after an interval finished.
+    /// Emitted when the machine settles in `Idle` or clears its cycle count while idle.
     WentIdle,
 }
 

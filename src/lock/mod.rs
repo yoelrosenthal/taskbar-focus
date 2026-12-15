@@ -76,6 +76,9 @@ pub enum Effect {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
+    /// Legacy v0.9 marker; read once on startup to migrate lock-paused sessions to idle.
+    #[serde(default, skip_serializing)]
+    pub dnd_suppressed: bool,
     /// The schedule as last accepted, so days whose cutoff passed while the app
     /// was closed are judged by the settings they had.
     accepted: LockSettings,

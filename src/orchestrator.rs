@@ -104,9 +104,14 @@ impl Orchestrator {
     /// Session notifications must already be registered; see `os::lock`.
     ///
     /// `config_lost` means the settings file could not be used.
-    pub fn new(mut config: Config, config_lost: bool, timer: Timer, dnd: DndWorker) -> Self {
+    pub fn new(mut config: Config, config_lost: bool, mut timer: Timer, dnd: DndWorker) -> Self {
+        let (lock, legacy_lock_pause) = lock::LockControl::new(&mut config, config_lost);
+        if legacy_lock_pause {
+            timer = Timer::new();
+            session::clear();
+        }
         Orchestrator {
-            lock: lock::LockControl::new(&mut config, config_lost),
+            lock,
             config,
             timer,
             clock: Clock::new(),
