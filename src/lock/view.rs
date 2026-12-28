@@ -68,7 +68,7 @@ pub enum Status {
         what: Kind,
     },
     Skipped {
-        next: Option<i64>,
+        next: Option<(i64, Kind)>,
     },
     Late {
         can_skip: bool,
@@ -396,9 +396,7 @@ impl Engine {
             .iter()
             .any(|o| o.skipped && o.day == today && o.end_of_day())
         {
-            return Status::Skipped {
-                next: next.map(|(lock, _)| lock),
-            };
+            return Status::Skipped { next };
         }
         next.map_or(Status::Hidden, |(lock, what)| Status::Next { lock, what })
     }

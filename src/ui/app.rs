@@ -873,7 +873,10 @@ impl App {
         };
         let lines = self.orch.lock_today();
         let today = match lines.iter().any(|l| matches!(l.what, Kind::Daily { .. })) {
-            true => lines.iter().map(today_row).collect(),
+            true => lines
+                .iter()
+                .map(|l| today_row(l, &self.orch.config.lock))
+                .collect(),
             false => Vec::new(),
         };
         if !today.is_empty() {
@@ -1020,7 +1023,10 @@ impl App {
             let asked = self.ask(&crate::ui::confirm::Question {
                 eyebrow: "STRICT LOCK",
                 title: &format!("Skip {name} today?"),
-                body: &format!("The PC will not lock at {at}. It locks again tomorrow."),
+                body: &format!(
+                    "The PC will not lock at {at}. It locks again on its next day, \
+                     and today's other locks still happen."
+                ),
                 keep: "Keep the lock",
                 action: "Skip today",
             });
@@ -1066,6 +1072,9 @@ impl App {
     /// Add `lock` to the schedule, or put it in place of the daily lock with
     /// its id.
     fn keep_daily_lock(&mut self, mut lock: crate::lock::settings::DailyLock) {
+        if !self.confirm_daily_change(&lock) {
+            return;
+        }
         let mut config = self.orch.config.clone();
         let daily = &mut config.lock.daily;
         let verb = match daily.iter_mut().find(|d| lock.id != 0 && d.id == lock.id) {
@@ -1082,6 +1091,31 @@ impl App {
         };
         crate::audit::log(&format!("lock: daily lock {verb}"));
         self.apply_daily_change(config, &lock.name);
+    }
+
+    /// Changing when or how a strict daily lock locks is confirmed first, like
+    /// skipping it. A new lock, or a new name or emoji, needs no answer.
+    fn confirm_daily_change(&mut self, lock: &crate::lock::settings::DailyLock) -> bool {
+        let Some(was) = self.orch.config.lock.daily_lock(lock.id) else {
+            return true;
+        };
+        let same_rules = crate::lock::settings::DailyLock {
+            name: was.name.clone(),
+            emoji: was.emoji.clone(),
+            ..lock.clone()
+        } == *was;
+        if !was.strict || !was.days.any() || same_rules {
+            return true;
+        }
+        let name = was.name.clone();
+        self.ask(&crate::ui::confirm::Question {
+            eyebrow: "STRICT LOCK",
+            title: &format!("Change {name}?"),
+            body: "It is strict. The change can make it lock later, for less time, or not \
+                   at all.",
+            keep: "Keep the lock",
+            action: "Change it",
+        })
     }
 
     /// Delete the daily lock `id`, once the user agrees.
@@ -1236,9 +1270,14 @@ impl App {
                 Kind::Daily { name, .. } => format!("Next: {}, {}", plain(name), when(lock)),
                 _ => format!("Next lock: {}", when(lock)),
             },
-            Status::Skipped { next: Some(lock) } => {
-                format!("Lock skipped. Next lock: {}", when(lock))
-            }
+            Status::Skipped {
+                next: Some((lock, what)),
+            } => match &what {
+                Kind::Daily { name, .. } => {
+                    format!("Lock skipped. Next: {}, {}", plain(name), when(lock))
+                }
+                _ => format!("Lock skipped. Next lock: {}", when(lock)),
+            },
             Status::Skipped { next: None } => "Lock skipped".into(),
             Status::Late { .. } => "Lock time passed, locking soon".into(),
             Status::LockedUntil { end, .. } => format!("Locked until {}", when(end)),
@@ -2152,11 +2191,18 @@ unsafe fn postpone_menu(longest: i64, lock: i64) -> windows::core::Result<HMENU>
 /// What the end of the locked period means, on the hover card's timeline.
 const UNTIL_ABOUT: &str = "unlocking before this locks it again";
 
-/// A stretch of time as the hover card says it: "24 min", "2 h 5 min".
-/// A line of today's locks on the hover card.
-fn today_row(line: &crate::lock::Line) -> crate::ui::lock_hover::TodayRow {
+/// A line of today's locks on the hover card. Only a daily lock still in the
+/// schedule can be changed from it.
+fn today_row(
+    line: &crate::lock::Line,
+    settings: &crate::lock::settings::LockSettings,
+) -> crate::ui::lock_hover::TodayRow {
     use crate::lock::LineState;
     let daily = matches!(line.what, Kind::Daily { .. });
+    let configured = match line.key {
+        Key::Daily { id, .. } => settings.daily_lock(id).is_some(),
+        _ => false,
+    };
     let name = match &line.what {
         Kind::EndOfDay => "End of day".to_string(),
         Kind::OneOff { .. } => "One-off lock".to_string(),
@@ -2180,7 +2226,7 @@ fn today_row(line: &crate::lock::Line) -> crate::ui::lock_hover::TodayRow {
             line.state,
             LineState::Done | LineState::Skipped | LineState::Missed
         ),
-        edit: daily,
+        edit: configured,
         skip: daily && open && line.can_skip,
     }
 }

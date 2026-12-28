@@ -384,8 +384,10 @@ impl App {
             Status::Next { lock, what } => {
                 format!("next: {}{}", when(lock), name_suffix(&what))
             }
-            Status::Skipped { next: Some(next) } => {
-                format!("skipped today, next: {}", when(next))
+            Status::Skipped {
+                next: Some((next, what)),
+            } => {
+                format!("skipped today, next: {}{}", when(next), name_suffix(&what))
             }
             Status::Skipped { next: None } => "skipped today".into(),
             Status::Late { .. } => "the lock time has passed, locking soon".into(),
@@ -467,7 +469,7 @@ impl App {
             ),
             Status::Skipped { next } => format!(
                 "{{\"status\":\"skipped\",\"next\":{}}}",
-                next.map_or("null".into(), at)
+                next.map_or("null".into(), |(lock, _)| at(lock))
             ),
             Status::Late { can_skip } => {
                 format!("{{\"status\":\"late\",\"can_skip\":{can_skip}}}")

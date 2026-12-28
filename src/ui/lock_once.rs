@@ -193,6 +193,9 @@ enum Field {
     Name,
     /// A daily lock's time.
     Time,
+    /// A daily lock's weekdays: the arrow keys move between them and Space
+    /// turns the one at `day_cursor` on or off.
+    Days,
 }
 
 /// Something on the panel that can be clicked.
@@ -227,6 +230,8 @@ struct State {
     daily_name: Naming,
     /// As many daily locks as allowed exist, so no other can be added.
     daily_full: bool,
+    /// The weekday the keyboard is on while the weekdays have focus, Monday 0.
+    day_cursor: usize,
     font_eyebrow: HFONT,
     font_title: HFONT,
     font_body: HFONT,
@@ -261,6 +266,10 @@ impl State {
                 self.daily.time = ClockTime(minutes.rem_euclid(24 * 60) as u16);
                 return;
             }
+            Field::Days => {
+                self.day_cursor = minutes.rem_euclid(7) as usize;
+                return;
+            }
             Field::Strict | Field::Name => return,
         };
         *value = minutes.clamp(low, high);
@@ -272,6 +281,7 @@ impl State {
             Field::Locked if self.every_day => self.daily.locked_minutes,
             Field::Locked => self.choice.locked,
             Field::Time => i64::from(self.daily.time.0),
+            Field::Days => self.day_cursor as i64,
             Field::Strict | Field::Name => 0,
         }
     }
@@ -281,6 +291,12 @@ impl State {
             true => self.daily.strict,
             false => self.choice.strict,
         }
+    }
+
+    /// Turn the weekday at `day_cursor` on or off.
+    fn switch_day(&mut self) {
+        let on = self.daily.days.has(self.day_cursor);
+        self.daily.days.set(self.day_cursor, !on);
     }
 
     fn switch_strict(&mut self) {
@@ -318,7 +334,13 @@ impl State {
     /// The fields Tab moves between.
     fn tab_order(&self) -> &'static [Field] {
         match self.every_day {
-            true => &[Field::Name, Field::Time, Field::Locked, Field::Strict],
+            true => &[
+                Field::Name,
+                Field::Time,
+                Field::Days,
+                Field::Locked,
+                Field::Strict,
+            ],
             false => &[Field::Lead, Field::Locked, Field::Strict],
         }
     }
@@ -708,6 +730,7 @@ unsafe fn run(
             daily_name: Naming::new(&daily.name, &daily.emoji),
             daily,
             daily_full: daily_count >= MAX_DAILY_LOCKS,
+            day_cursor: 0,
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(24, FW_SEMIBOLD.0 as i32),
             font_body: make_font(15, FW_NORMAL.0 as i32),
@@ -780,16 +803,20 @@ fn daily_summary(st: &State) -> (String, String) {
         format_time(until)
     );
     let cutoff = ClockTime(((d.time.0 as i64 + 24 * 60 - 5) % (24 * 60)) as u16);
+    let day = match d.time.0 < 5 {
+        true => "the day before",
+        false => "on the day",
+    };
     let second = match () {
         _ if !d.days.any() => "Pick at least one day.".to_string(),
         _ if !st.editing() && st.daily_full => {
             format!("The schedule is full: {MAX_DAILY_LOCKS} daily locks at most.")
         }
         _ if d.strict => format!(
-            "Can be skipped until {} on the day. Strict: can't exit.",
+            "Can be skipped until {} {day}. Strict: can't exit.",
             format_time(cutoff)
         ),
-        _ => format!("Can be skipped until {} on the day.", format_time(cutoff)),
+        _ => format!("Can be skipped until {} {day}.", format_time(cutoff)),
     };
     (first, second)
 }
@@ -992,6 +1019,10 @@ unsafe fn paint_daily(hdc: HDC, st: &State) {
         let (fill, edge, ink) = match st.daily.days.has(day) {
             true => (c(INK), c(INK), c(BG)),
             false => (c(BG), c(EDGE), c(DIM)),
+        };
+        let edge = match st.focus == Field::Days && st.day_cursor == day {
+            true => c(FOCUS),
+            false => edge,
         };
         fill_round(hdc, rc, fill, edge, 8);
         text(hdc, letters, rc, st.font_small, ink, CENTRED);
@@ -1346,8 +1377,9 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             st.focus = if every_day { Field::Name } else { Field::Lead };
         }
         Target::Day(day) => {
-            let on = st.daily.days.has(day);
-            st.daily.days.set(day, !on);
+            st.focus = Field::Days;
+            st.day_cursor = day;
+            st.switch_day();
         }
         Target::NameBox => st.focus = Field::Name,
         Target::Emoji => {
@@ -1460,6 +1492,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 k if k == VK_UP.0 || k == VK_RIGHT.0 => st.change(st.focus, by),
                 k if k == VK_DOWN.0 || k == VK_LEFT.0 => st.change(st.focus, -by),
                 k if k == VK_SPACE.0 && st.focus == Field::Strict => st.switch_strict(),
+                k if k == VK_SPACE.0 && st.focus == Field::Days => st.switch_day(),
                 _ => return LRESULT(0),
             }
             let _ = InvalidateRect(Some(hwnd), None, false);

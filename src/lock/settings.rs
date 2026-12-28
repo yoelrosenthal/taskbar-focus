@@ -192,7 +192,7 @@ impl LockSettings {
         let mut seen = Vec::new();
         for i in 0..daily.len() {
             if daily[i].id == 0 || seen.contains(&daily[i].id) {
-                daily[i].id = next_daily_id(daily, 0);
+                daily[i].id = next_daily_id(daily, unix_seconds());
             }
             seen.push(daily[i].id);
         }
@@ -208,6 +208,13 @@ impl LockSettings {
     }
 }
 
+/// The current time in Unix seconds, from which new daily lock ids are made.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs())
+}
+
 /// The most daily locks there can be.
 pub const MAX_DAILY_LOCKS: usize = 6;
 /// The longest name a daily lock can have, in characters.
@@ -217,8 +224,9 @@ pub const DAILY_LOCK_NAME_MAX: usize = 20;
 pub const DAILY_LOCKED: (i64, i64) = (1, 120);
 
 /// An id for a new daily lock: `wanted`, or the next one free above every id
-/// in `daily`. Ids are never reused, so that the record of a deleted lock is
-/// not taken for a new one's; `wanted` is normally the time in seconds.
+/// in `daily`. `wanted` is the time in seconds, so an id is not reused after
+/// its lock is deleted and the record of the old lock is not taken for the new
+/// one's.
 pub fn next_daily_id(daily: &[DailyLock], wanted: u64) -> u64 {
     let highest = daily.iter().map(|d| d.id).max().unwrap_or(0);
     wanted.max(highest + 1)
@@ -230,6 +238,16 @@ pub struct Days(pub u8);
 
 /// How weekdays are written in the settings file.
 pub const DAY_NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/// The weekdays written out in full, which the settings file also accepts.
+const FULL_DAY_NAMES: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
 
 impl Days {
     pub fn has(self, weekday: usize) -> bool {
@@ -265,7 +283,8 @@ impl<'de> Deserialize<'de> for Days {
         let mut days = Days(0);
         for name in names {
             let name = name.trim().to_ascii_lowercase();
-            if let Some(i) = DAY_NAMES.iter().position(|n| name.starts_with(n)) {
+            let known = |i: usize| name == DAY_NAMES[i] || name == FULL_DAY_NAMES[i];
+            if let Some(i) = (0..7).find(|&i| known(i)) {
                 days.set(i, true);
             }
         }

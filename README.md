@@ -132,8 +132,9 @@ locked, from 1 minute to 2 hours, and whether it is **Strict**, then press
 **Add to schedule**. There is room for six.
 
 Five minutes before a daily lock, a warning opens, and in the last minute the
-timer window counts the seconds. Until then you can postpone it, or skip it
-for today only; it locks again on its next day. A daily lock added less than 5
+timer window counts the seconds. Up to that warning you can postpone it, or
+skip it for today only, and it locks again on its next day; once the warning
+opens, it can no longer be postponed or skipped. A daily lock added less than 5
 minutes before its time starts on its next day.
 
 When there are daily locks, the card over the timer window lists all of

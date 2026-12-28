@@ -123,6 +123,8 @@ const ID_LOCK_NUMBER: usize = 200;
 const ID_AUTOSTART: usize = 210;
 const ID_DAILY_EDIT: usize = 450;
 const ID_DAILY_DELETE: usize = 460;
+/// What a daily lock's delete button shows; its accessible name is "Delete".
+const DELETE_GLYPH: &str = "\u{2715}";
 const ID_DAILY_ADD: usize = 470;
 const ID_KEYS: usize = 220;
 /// The first of the shortcut fields, one for each of [`shortcuts::ALL`].
@@ -1123,11 +1125,7 @@ impl Rows {
             "Edit",
             "Change this daily lock in the lock panel, or delete it from there.",
         );
-        let delete = button(
-            ID_DAILY_DELETE + slot,
-            "\u{2715}",
-            "Delete this daily lock.",
-        );
+        let delete = button(ID_DAILY_DELETE + slot, "Delete", "Delete this daily lock.");
         self.push(Row {
             kind: Kind::Daily,
             hwnd: edit,
@@ -2427,6 +2425,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
     let mut buf = [0u16; 64];
     let n = GetWindowTextW(h, &mut buf) as usize;
     let mut label: Vec<u16> = buf[..n].to_vec();
+    if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&id) {
+        label = DELETE_GLYPH.encode_utf16().collect();
+    }
     SetBkMode(cd.hdc, TRANSPARENT);
     let old_font = SelectObject(cd.hdc, st.font.into());
     if is_switch {
