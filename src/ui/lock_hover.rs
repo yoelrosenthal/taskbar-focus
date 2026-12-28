@@ -392,6 +392,8 @@ pub fn button_on_screen(hwnd: HWND, index: usize) -> RECT {
     }
 }
 
+/// Draw `s` in `rc`. An empty one is skipped, since Windows reads the text even
+/// when told it has no characters.
 unsafe fn text(
     hdc: HDC,
     font: HFONT,
@@ -400,6 +402,9 @@ unsafe fn text(
     mut rc: RECT,
     how: DRAW_TEXT_FORMAT,
 ) {
+    if s.is_empty() {
+        return;
+    }
     let old = SelectObject(hdc, font.into());
     SetTextColor(hdc, colour);
     let mut units: Vec<u16> = s.encode_utf16().collect();
@@ -414,6 +419,9 @@ unsafe fn fill(hdc: HDC, rc: RECT, colour: COLORREF) {
 }
 
 unsafe fn label_width(hdc: HDC, font: HFONT, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
     let old = SelectObject(hdc, font.into());
     let units: Vec<u16> = s.encode_utf16().collect();
     let mut size = windows::Win32::Foundation::SIZE::default();
