@@ -229,7 +229,11 @@ fn tile_rect(index: usize, count: usize) -> RECT {
     let n = count.max(1) as i32;
     let width = (W - 2 * PAD - TILE_GAP * (n - 1)) / n;
     let left = PAD + index as i32 * (width + TILE_GAP);
-    rect(left, TILES_TOP, left + width, TILES_TOP + TILE_H)
+    let right = match index as i32 == n - 1 {
+        true => W - PAD,
+        false => left + width,
+    };
+    rect(left, TILES_TOP, right, TILES_TOP + TILE_H)
 }
 
 /// The box a name is typed into, in place of the saved-lock row.
@@ -282,8 +286,12 @@ fn pick_rect(field: Field, index: usize) -> RECT {
     let count = PICKS.len() as i32;
     let width = (W - 2 * PAD - gap * (count - 1)) / count;
     let left = PAD + index as i32 * (width + gap);
+    let right = match index as i32 == count - 1 {
+        true => W - PAD,
+        false => left + width,
+    };
     let top = row_top(field) + ROW_H + 8;
-    rect(left, top, left + width, top + 26)
+    rect(left, top, right, top + 26)
 }
 
 fn switch_rect() -> RECT {
@@ -687,8 +695,9 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 text(hdc, &lock.name, name, st.font_tile, c(INK), clipped);
                 let lengths = match count < MAX_SAVED_LOCKS {
                     true => format!(
-                        "in {} \u{b7} {} min",
-                        lock.lead_minutes, lock.locked_minutes
+                        "in {} \u{b7} {}",
+                        short_minutes(lock.lead_minutes),
+                        short_minutes(lock.locked_minutes)
                     ),
                     false => format!(
                         "{} \u{b7} {}",
@@ -716,8 +725,8 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
     }
 }
 
-/// Minutes as a full row of buttons says them: "45m", "12h", "1h30m".
-fn short_minutes(minutes: i64) -> String {
+/// Minutes as saved locks are labelled: "45m", "12h", "1h30m".
+pub fn short_minutes(minutes: i64) -> String {
     match (minutes / 60, minutes % 60) {
         (0, m) => format!("{m}m"),
         (h, 0) => format!("{h}h"),

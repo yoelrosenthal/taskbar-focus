@@ -1162,10 +1162,10 @@ impl App {
         );
         for (i, lock) in self.orch.config.saved_locks.iter().enumerate() {
             let label = format!(
-                "{}\tin {} \u{b7} {} min",
+                "{}\tin {} \u{b7} {}",
                 plain(&lock.name),
-                lock.lead_minutes,
-                lock.locked_minutes
+                crate::ui::lock_once::short_minutes(lock.lead_minutes),
+                crate::ui::lock_once::short_minutes(lock.locked_minutes)
             );
             lines.line(
                 MF_STRING,
