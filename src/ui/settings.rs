@@ -2022,6 +2022,7 @@ fn layout_order(st: &State, visible: &mut [bool]) -> Vec<usize> {
         None => find(Kind::DailyAdd, 0),
     };
     if let Some(replaced) = replaced {
+        visible[own] |= visible[replaced];
         visible[replaced] = false;
         order.retain(|i| *i != own);
         let at = order.iter().position(|i| *i == replaced);
@@ -3142,21 +3143,23 @@ pub fn show_daily_locks(hwnd: HWND, daily: &[DailyLock]) {
     }
 }
 
-unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
+/// The configuration as every page shows it, or what is wrong with it. Nothing
+/// is changed or saved.
+unsafe fn collect(st: &State, save_as_new: bool) -> Result<Config, String> {
     let pane = st.pane;
-    let app = &mut *st.app;
+    let app = &*st.app;
     let mut cfg = app.config().clone();
 
     let idx = st.current.min(st.presets.len().saturating_sub(1));
     read_lock(pane, &mut cfg.lock)?;
     let edited = read_preset(pane, &st.presets[idx])
         .map_err(|field| format!("\"{field}\" needs a number greater than zero."))?;
-    if save_as_new && !st.presets.iter().any(|p| p.name == edited.name) {
-        st.presets.push(edited.clone());
-    } else {
-        st.presets[idx] = edited.clone();
-    }
     cfg.presets = st.presets.clone();
+    if save_as_new && !cfg.presets.iter().any(|p| p.name == edited.name) {
+        cfg.presets.push(edited.clone());
+    } else {
+        cfg.presets[idx] = edited.clone();
+    }
     cfg.active_preset = edited.name;
 
     cfg.behavior.sequence_enabled = checked(pane, ID_SEQUENCE);
@@ -3659,10 +3662,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | ID_MINI | ID_HOTKEYS | ID_KEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
                     BN_CLICKED,
                 ) => sync_dependencies(st.pane),
-                (ID_SAVE | ID_SAVE_AS, BN_CLICKED) if st.editor.is_some() => {
-                    daily::keep(hwnd, st, Some(id))
-                }
                 (ID_SAVE | ID_SAVE_AS, BN_CLICKED) => match collect(st, id == ID_SAVE_AS) {
+                    Ok(_) if st.editor.is_some() => daily::keep(hwnd, st, Some(id)),
                     Ok(cfg) => {
                         let autostart = crate::os::autostart::set(checked(st.pane, ID_AUTOSTART));
                         (*st.app).apply_config(cfg);

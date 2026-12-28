@@ -39,6 +39,8 @@ pub(super) struct Editor {
     /// The lock as it was when the editor opened, with the icon chosen since.
     /// Everything else is read from the controls. A new lock has id 0.
     lock: DailyLock,
+    /// The lock as it was when the editor opened.
+    original: DailyLock,
     /// The place of the lock among the daily locks, or `None` for a new one.
     pub slot: Option<usize>,
     /// The icon grid is open.
@@ -238,6 +240,7 @@ unsafe fn open(hwnd: HWND, st: &mut State, slot: Option<usize>) {
     }
     set_checked(pane, ID_STRICT, lock.strict);
     st.editor = Some(Editor {
+        original: lock.clone(),
         lock,
         slot,
         picking: false,
@@ -400,16 +403,25 @@ pub fn daily_lock_kept(hwnd: HWND) {
     }
 }
 
-/// Follow a change to the daily locks made elsewhere: the lock being changed
-/// may have moved, or be gone, which closes the editor.
-pub(super) fn follow(st: &mut State, daily: &[DailyLock]) {
-    let Some(editor) = st.editor.as_mut().filter(|e| e.slot.is_some()) else {
+/// Follow a change to the daily locks. The lock being changed may have moved.
+/// If it is gone, or was changed elsewhere, the editor closes, so that saving
+/// it can't undo that change. A lock just kept from the editor itself matches
+/// what the editor shows, and [`daily_lock_kept`] closes it.
+pub(super) unsafe fn follow(st: &mut State, daily: &[DailyLock]) {
+    let Some(mut editor) = st.editor.take() else {
         return;
     };
-    editor.slot = daily.iter().position(|d| d.id == editor.lock.id);
-    if editor.slot.is_none() {
-        st.editor = None;
+    if editor.slot.is_some() {
+        editor.slot = daily.iter().position(|d| d.id == editor.lock.id);
+        let Some(now) = editor.slot.map(|slot| &daily[slot]) else {
+            return;
+        };
+        let kept_here = || read(st, &editor).is_ok_and(|shown| shown == *now);
+        if *now != editor.original && !kept_here() {
+            return;
+        }
     }
+    st.editor = Some(editor);
 }
 
 /// The other daily locks can't be changed while the editor is open, so that

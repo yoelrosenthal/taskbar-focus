@@ -31,6 +31,8 @@ struct State {
     picker: Picker,
     /// The name of the icon the lock has now.
     current: String,
+    /// The icon the mouse button went down on.
+    pressed: Option<usize>,
     font: HFONT,
     accent: u32,
 }
@@ -67,6 +69,7 @@ pub unsafe fn create(parent: HWND, id: usize, font: HFONT, accent: u32) {
     let state = Box::new(State {
         picker: Picker::new("", "", COLUMNS, ROWS),
         current: String::new(),
+        pressed: None,
         font,
         accent,
     });
@@ -82,6 +85,7 @@ pub unsafe fn find(hwnd: HWND, typed: &str, current: &str) {
     if let Some(st) = state(hwnd) {
         st.picker = Picker::new(typed, current, COLUMNS, ROWS);
         st.current = current.to_string();
+        st.pressed = None;
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -193,8 +197,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            st.pressed = icon_at(st, lparam);
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
-            if let Some(i) = icon_at(st, lparam) {
+            let pressed = st.pressed.take();
+            if let Some(i) = icon_at(st, lparam).filter(|i| pressed == Some(*i)) {
                 st.picker.at = i;
                 let id = GetDlgCtrlID(hwnd) as usize;
                 if let Ok(parent) = GetParent(hwnd) {

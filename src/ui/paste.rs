@@ -41,15 +41,16 @@ unsafe extern "system" fn subclass(
 ) -> LRESULT {
     match msg {
         WM_PASTE => {
-            if let Some(text) = clipboard_text(edit) {
-                let text = wide(&on_one_line(&text));
-                SendMessageW(
-                    edit,
-                    EM_REPLACESEL,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(text.as_pcwstr().0 as isize)),
-                );
-            }
+            let Some(text) = clipboard_text(edit) else {
+                return DefSubclassProc(edit, msg, wparam, lparam);
+            };
+            let text = wide(&on_one_line(&text));
+            SendMessageW(
+                edit,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(text.as_pcwstr().0 as isize)),
+            );
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -60,11 +61,16 @@ unsafe extern "system" fn subclass(
     }
 }
 
-/// `text` with its line breaks and tabs turned into single spaces. Text
-/// without any is left exactly as it is.
+/// `text` with its line breaks and tabs, and any spaces around them, turned
+/// into single spaces. Other spacing is left as it is.
 fn on_one_line(text: &str) -> String {
     match text.contains(char::is_control) {
-        true => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        true => text
+            .split(char::is_control)
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
         false => text.to_string(),
     }
 }
