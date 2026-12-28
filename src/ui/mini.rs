@@ -645,6 +645,9 @@ struct LockView {
     strict: bool,
     /// Keep the phase name in front of the chip while both fit.
     keep_phase: bool,
+    /// A one-off lock's length outranks the phase name: the chip drops the
+    /// phase before it drops the length, the last and shortest text.
+    length_first: bool,
     /// Text after the chip, such as the timer during the last minute, longest
     /// first.
     trailing: Vec<String>,
@@ -669,6 +672,7 @@ fn plain_chip(look: ChipLook, texts: Vec<String>) -> LockView {
         fill: None,
         strict: false,
         keep_phase: false,
+        length_first: false,
         trailing: Vec::new(),
         clock: None,
         urgent: false,
@@ -781,6 +785,7 @@ fn lock_view(
             v.fill = day_bar(lock);
             v.strict = strict;
             v.keep_phase = true;
+            v.length_first = one_off_for.is_some();
             v
         }
         Glance::Cutoff {
@@ -925,7 +930,11 @@ unsafe fn choose_chip_line(
     let mut options: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
     let first_trailing = lock.trailing.first().cloned();
     if lock.keep_phase {
-        for t in &lock.texts {
+        let with_phase = match lock.length_first {
+            true => lock.texts.len().saturating_sub(1),
+            false => lock.texts.len(),
+        };
+        for t in lock.texts.iter().take(with_phase) {
             options.push((phase_name.clone(), Some(t.clone()), first_trailing.clone()));
         }
     }

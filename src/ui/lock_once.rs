@@ -279,6 +279,16 @@ thread_local! {
     static OPEN: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
 }
 
+/// Close the panel without setting a lock, as a lock that is due does.
+pub fn cancel() {
+    let open = OPEN.get();
+    if !open.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(open);
+        }
+    }
+}
+
 /// Whether the panel is open.
 pub fn is_open() -> bool {
     !OPEN.get().is_invalid()
@@ -374,7 +384,7 @@ fn summary(choice: Choice, now: i64) -> (String, String) {
         false => "Can't be cancelled once set.".into(),
     };
     let second = match choice.strict {
-        true => format!("{cancel} Strict: no Exit until it unlocks."),
+        true => format!("{cancel} Strict: no Exit."),
         false => cancel,
     };
     (first, second)

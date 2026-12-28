@@ -75,7 +75,7 @@ const ID_LOCK_POSTPONE: usize = 1010;
 const ID_LOCK_SKIP: usize = 1011;
 const ID_LOCK_SKIP_LATE: usize = 1012;
 const ID_LOCK_END: usize = 1013;
-const ID_LOCK_ONCE: usize = 1014;
+const ID_LOCK_ONCE: usize = 1015;
 /// The menu's first line, which names the app and its state. It is not
 /// disabled, because Windows would then grey out the app icon beside it, and
 /// choosing it does nothing.
@@ -557,6 +557,7 @@ impl App {
         self.lock_due = Some(unsafe { GetTickCount64() });
         crate::ui::confirm::cancel();
         crate::ui::postpone_list::cancel();
+        crate::ui::lock_once::cancel();
         unsafe {
             let _ = EndMenu();
             if let Some(settings) = self.settings_hwnd {
