@@ -355,11 +355,12 @@ impl State {
 }
 
 /// How far one press moves `field`: five minutes for a time, an hour with
-/// Shift; one minute for a length, five with Shift.
+/// Shift; one minute for a length, five with Shift; always one weekday.
 fn step(field: Field, shift: bool) -> i64 {
     match (field, shift) {
         (Field::Time, false) => 5,
         (Field::Time, true) => 60,
+        (Field::Days, _) => 1,
         (_, false) => 1,
         (_, true) => 5,
     }
