@@ -863,15 +863,14 @@ impl App {
                     true,
                 )
             }
-            Status::Next { lock, what } => (
-                match what.name() {
+            Status::Next { lock, what } => {
+                icon = what.glyph();
+                let title = match what.name() {
                     Some(name) => format!("Next PC lock {}, {name}", when(lock)),
                     None => format!("Next PC lock {}", when(lock)),
-                },
-                Vec::new(),
-                None,
-                false,
-            ),
+                };
+                (title, Vec::new(), None, false)
+            }
             Status::Skipped { .. } | Status::Hidden => return None,
         };
         let lines = self.orch.lock_today();

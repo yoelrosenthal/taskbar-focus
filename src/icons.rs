@@ -171,11 +171,25 @@ pub const ALL: &[Icon] = &[
 /// emoji `name`.
 pub fn find(name: &str) -> Option<&'static Icon> {
     let name = name.trim().to_lowercase();
-    let first = name.chars().next()?;
     ALL.iter().find(|i| i.name == name).or_else(|| {
-        ALL.iter()
-            .find(|i| !first.is_ascii() && i.emoji.contains(first))
+        let emoji = plain_emoji(&name)?;
+        ALL.iter().find(|i| i.emoji.contains(emoji))
     })
+}
+
+/// The one character `emoji` is made of besides its skin tone, its gender and
+/// the marks that join them. `None` for an emoji joined from several, which
+/// means something else than its first part.
+fn plain_emoji(emoji: &str) -> Option<char> {
+    let extra = |ch: &char| {
+        matches!(
+            ch,
+            '\u{FE0F}' | '\u{200D}' | '\u{2640}' | '\u{2642}' | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+    };
+    let mut parts = emoji.chars().filter(|ch| !extra(ch));
+    let only = parts.next().filter(|ch| !ch.is_ascii())?;
+    parts.next().is_none().then_some(only)
 }
 
 /// The name [`find`] knows `saved` by, empty when it knows none.

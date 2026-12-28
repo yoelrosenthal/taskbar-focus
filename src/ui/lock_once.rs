@@ -817,7 +817,9 @@ unsafe fn run(
                 -1 => break,
                 _ => {}
             }
-            redirect_key(&*st, hwnd, &mut msg);
+            if !finished {
+                redirect_key(&*st, hwnd, &mut msg);
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if finished || !IsWindow(Some(hwnd)).as_bool() {

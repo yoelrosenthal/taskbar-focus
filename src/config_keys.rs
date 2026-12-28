@@ -80,7 +80,8 @@ pub fn set(
         )));
     }
     let named = key.starts_with("lock.daily.");
-    if named && key.ends_with(".icon") && crate::icons::clean(value) != value.trim() {
+    let icon = (named && key.ends_with(".icon")).then(|| crate::icons::clean(value));
+    if icon.as_deref() == Some("") && !value.trim().is_empty() {
         return Err(KeyError(format!(
             "{key} takes the name of an icon in the lock panel, not `{value}`\n  taskbar-focus.exe --set {key} coffee"
         )));
@@ -90,6 +91,7 @@ pub fn set(
             "{key} cannot be empty; remove it in Settings or the lock panel"
         )));
     }
+    let value = icon.as_deref().unwrap_or(value);
     let mut changed = with_value(config, key, value)?;
     keep_active_preset(config, &mut changed, key)?;
     refuse_clamped(&changed, key, value)?;
