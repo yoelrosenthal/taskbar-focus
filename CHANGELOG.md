@@ -10,6 +10,18 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.13.0] - 2026-12-28
+
+### Added
+
+- add and change daily locks right on the Settings page
+
+### Fixed
+
+- act on review of the daily lock editor
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.12.0...v0.13.0
+
 ## [0.12.0] - 2026-12-28
 
 ### Added
