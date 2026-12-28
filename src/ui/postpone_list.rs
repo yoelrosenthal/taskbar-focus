@@ -265,15 +265,7 @@ unsafe fn text(
 }
 
 unsafe fn round_fill(hdc: HDC, rc: RECT, colour: COLORREF, radius: i32) {
-    let brush = CreateSolidBrush(colour);
-    let pen = CreatePen(PS_SOLID, 1, colour);
-    let old_brush = SelectObject(hdc, brush.into());
-    let old_pen = SelectObject(hdc, pen.into());
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
+    crate::ui::fluent::round_rect(hdc, rc, rgb(0x2C, 0x2A, 0x28), colour, colour, radius);
 }
 
 unsafe fn paint(hdc: HDC, st: &State, h: i32) {

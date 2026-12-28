@@ -1,7 +1,7 @@
 //! What the user should currently see: the card on screen and the tray line.
 
-use super::occurrence::Occurrence;
-use super::settings::{weekday, Day, MINUTE};
+use super::occurrence::{Key, Occurrence};
+use super::settings::{weekday, MINUTE};
 use super::{Enforcer, Engine, Moment, Session, Zone};
 
 /// What a button on a card does.
@@ -31,7 +31,10 @@ pub enum CardKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub kind: CardKind,
-    pub day: Day,
+    /// The lock the card is about.
+    pub key: Key,
+    /// For a one-off lock, how long it keeps the PC locked, in ms.
+    pub one_off_for: Option<i64>,
     /// The lock time, or the end of the locked period, in Unix ms.
     pub at: i64,
     pub cutoff: i64,
@@ -47,16 +50,21 @@ pub enum Status {
     Hidden,
     /// A lock can still be postponed or skipped.
     Open {
-        day: Day,
+        key: Key,
         lock: i64,
         cutoff: i64,
         left: i64,
         strict: bool,
         today: bool,
         postpone_minutes: i64,
+        /// For a one-off lock, how long it keeps the PC locked, in ms.
+        one_off_for: Option<i64>,
     },
     CutoffPassed {
         lock: i64,
+        strict: bool,
+        /// For a one-off lock, how long it keeps the PC locked, in ms.
+        one_off_for: Option<i64>,
     },
     Next {
         lock: i64,
@@ -69,6 +77,8 @@ pub enum Status {
     },
     LockedUntil {
         end: i64,
+        /// The full length of the locked period, in ms.
+        length: i64,
         can_end: bool,
     },
 }
@@ -76,8 +86,13 @@ pub enum Status {
 /// What the timer window shows about the coming or current lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glance {
-    /// Before the cutoff warning. `lock` is in Unix ms.
-    Ahead { lock: i64, strict: bool },
+    /// Before the cutoff warning. `lock` is in Unix ms. `one_off_for` is how
+    /// long a one-off lock keeps the PC locked, in ms.
+    Ahead {
+        lock: i64,
+        strict: bool,
+        one_off_for: Option<i64>,
+    },
     /// From the cutoff warning until the cutoff.
     Cutoff {
         lock: i64,
@@ -85,7 +100,11 @@ pub enum Glance {
         strict: bool,
     },
     /// After the cutoff, until the last minute.
-    Fixed { lock: i64, strict: bool },
+    Fixed {
+        lock: i64,
+        strict: bool,
+        one_off_for: Option<i64>,
+    },
     /// The last minute before a lock, or a late return: ms until the PC locks.
     Countdown { ms: i64 },
     /// Unlocked early: the end of the locked period, and ms until it locks
@@ -101,9 +120,11 @@ const LAST_MINUTE: i64 = MINUTE;
 /// The lock that matters right now, the most pressing first. The tray menu and
 /// the timer window both start from this, so they never disagree.
 enum Current<'a> {
-    /// In a locked period, with the longest time left of any.
+    /// In a locked period, with the longest time left of any, and the full
+    /// length of that period.
     Period {
         left: i64,
+        length: i64,
     },
     /// Warning of a late return.
     Late(&'a Occurrence),
@@ -118,16 +139,23 @@ impl Engine {
     /// The lock that matters right now.
     fn current(&self, now: Moment, zone: &dyn Zone) -> Current<'_> {
         let all = &self.saved.occurrences;
-        if let Some(left) = all
+        if let Some((left, length)) = all
             .iter()
             .filter(|o| o.active())
-            .filter_map(|o| o.period.as_ref())
-            .map(|p| p.left.remaining)
-            .max()
+            .filter_map(|o| {
+                o.period
+                    .as_ref()
+                    .map(|p| (p.left.remaining, o.rules.locked.max(MINUTE)))
+            })
+            .max_by_key(|(left, _)| *left)
         {
-            return Current::Period { left };
+            return Current::Period { left, length };
         }
-        if let Some(o) = all.iter().find(|o| o.warning_of_late_return()) {
+        if let Some(o) = all
+            .iter()
+            .filter(|o| o.warning_of_late_return())
+            .min_by_key(|o| o.lock_instant(zone))
+        {
             return Current::Late(o);
         }
         if let Some(o) = all
@@ -146,7 +174,7 @@ impl Engine {
     /// What the timer window should show about locks. Changes nothing.
     pub fn glance(&self, now: Moment, zone: &dyn Zone) -> Option<Glance> {
         let o = match self.current(now, zone) {
-            Current::Period { left } => {
+            Current::Period { left, .. } => {
                 let end = now.wall + left;
                 return Some(match self.enforcer {
                     Enforcer::Relock { until } if self.held.is_none() => Glance::Relock {
@@ -177,16 +205,25 @@ impl Engine {
         let left = o.remaining(now, zone);
         let lock = now.wall + left;
         let strict = o.rules.day.strict;
+        let one_off_for = o.one_off_for();
         let cutoff = o.cutoff_instant(zone);
         Some(match () {
             _ if left <= LAST_MINUTE => Glance::Countdown { ms: left.max(0) },
-            _ if o.fixed.is_some() => Glance::Fixed { lock, strict },
+            _ if o.fixed.is_some() => Glance::Fixed {
+                lock,
+                strict,
+                one_off_for,
+            },
             _ if cutoff - now.wall <= o.rules.warn_before_cutoff => Glance::Cutoff {
                 lock,
                 cutoff,
                 strict,
             },
-            _ => Glance::Ahead { lock, strict },
+            _ => Glance::Ahead {
+                lock,
+                strict,
+                one_off_for,
+            },
         })
     }
 
@@ -207,30 +244,28 @@ impl Engine {
         match card.kind {
             CardKind::Failed => self.failure_dismissed = true,
             CardKind::Late | CardKind::Relock => self.countdown_dismissed = true,
-            CardKind::Cutoff { .. } => {
-                self.change_day(card.day, |o| o.cutoff_dismissed = Some(cutoff))
-            }
-            CardKind::Upcoming => self.change_day(card.day, |o| o.lock_dismissed = true),
+            CardKind::Cutoff { .. } => self.change(card.key, |o| o.cutoff_dismissed = Some(cutoff)),
+            CardKind::Upcoming => self.change(card.key, |o| o.lock_dismissed = true),
         }
     }
 
-    fn change_day(&mut self, day: Day, change: impl Fn(&mut Occurrence)) {
+    fn change(&mut self, key: Key, change: impl Fn(&mut Occurrence)) {
         self.saved
             .occurrences
             .iter_mut()
-            .filter(|o| o.day == day)
+            .filter(|o| o.key() == key && (o.pending() || o.active()))
             .for_each(change);
         self.dirty = true;
     }
 
     fn period_card(&self, now: Moment) -> Option<Card> {
-        let (day, period) = self
+        let (key, one_off_for, period) = self
             .saved
             .occurrences
             .iter()
             .filter(|o| o.active())
-            .filter_map(|o| o.period.as_ref().map(|p| (o.day, p)))
-            .max_by_key(|(_, p)| p.left.remaining)?;
+            .filter_map(|o| o.period.as_ref().map(|p| (o.key(), o.one_off_for(), p)))
+            .max_by_key(|(_, _, p)| p.left.remaining)?;
         let (kind, ms) = match self.enforcer {
             Enforcer::Relock { until } => (CardKind::Relock, Some(until - now.awake)),
             Enforcer::Retry { .. } | Enforcer::Attempting { .. } if self.failure_reported => {
@@ -248,7 +283,8 @@ impl Engine {
         let end = self.can_end().then_some(Action::EndPeriod);
         Some(Card {
             kind,
-            day,
+            key,
+            one_off_for,
             at: now.wall + period.left.remaining,
             cutoff: 0,
             seconds: ms.map(whole_seconds),
@@ -265,7 +301,8 @@ impl Engine {
             .saved
             .occurrences
             .iter()
-            .find(|o| o.warning_of_late_return())?;
+            .filter(|o| o.warning_of_late_return())
+            .min_by_key(|o| o.lock_instant(zone))?;
         let left = match o.late_short {
             Some(short) => short.remaining,
             None => o.late?.remaining,
@@ -273,7 +310,8 @@ impl Engine {
         let skip = (!o.rules.day.strict).then_some(Action::SkipLate);
         Some(Card {
             kind: CardKind::Late,
-            day: o.day,
+            key: o.key(),
+            one_off_for: o.one_off_for(),
             at: o.lock_instant(zone),
             cutoff: 0,
             seconds: Some(whole_seconds(left)),
@@ -283,13 +321,19 @@ impl Engine {
     }
 
     fn upcoming_card(&self, now: Moment, zone: &dyn Zone) -> Option<Card> {
-        let o = self.saved.occurrences.iter().find(|o| {
-            let left = o.remaining(now, zone);
-            o.pending() && !o.lock_dismissed && left > 0 && left <= o.rules.warn_before_lock
-        })?;
+        let o = self
+            .saved
+            .occurrences
+            .iter()
+            .filter(|o| {
+                let left = o.remaining(now, zone);
+                o.pending() && !o.lock_dismissed && left > 0 && left <= o.rules.warn_before_lock
+            })
+            .min_by_key(|o| o.remaining(now, zone))?;
         Some(Card {
             kind: CardKind::Upcoming,
-            day: o.day,
+            key: o.key(),
+            one_off_for: o.one_off_for(),
             at: now.wall + o.remaining(now, zone),
             cutoff: 0,
             seconds: None,
@@ -319,7 +363,8 @@ impl Engine {
         let postpone = (!passed && o.postponements_left() > 0).then_some(Action::Postpone);
         Some(Card {
             kind: CardKind::Cutoff { passed },
-            day: o.day,
+            key: o.key(),
+            one_off_for: o.one_off_for(),
             at: now.wall + o.remaining(now, zone),
             cutoff,
             seconds: None,
@@ -332,9 +377,10 @@ impl Engine {
         let all = &self.saved.occurrences;
         let today = zone.day_of(now.wall);
         match self.current(now, zone) {
-            Current::Period { left } => {
+            Current::Period { left, length } => {
                 return Status::LockedUntil {
                     end: now.wall + left,
+                    length,
                     can_end: self.can_end(),
                 }
             }
@@ -346,23 +392,29 @@ impl Engine {
             Current::Fixed(o) => {
                 return Status::CutoffPassed {
                     lock: now.wall + o.remaining(now, zone),
+                    strict: o.rules.day.strict,
+                    one_off_for: o.one_off_for(),
                 }
             }
             Current::Adjustable(o) => {
                 return Status::Open {
-                    day: o.day,
+                    key: o.key(),
                     lock: o.lock_instant(zone),
                     cutoff: o.cutoff_instant(zone),
                     left: o.postponements_left(),
                     strict: o.rules.day.strict,
                     today: o.day == today,
                     postpone_minutes: o.rules.postpone / MINUTE,
+                    one_off_for: o.one_off_for(),
                 }
             }
             Current::None => {}
         }
         let next = self.next_lock(now, zone);
-        if all.iter().any(|o| o.skipped && o.day == today) {
+        if all
+            .iter()
+            .any(|o| o.skipped && o.day == today && o.one_off.is_none())
+        {
             return Status::Skipped { next };
         }
         next.map_or(Status::Hidden, |lock| Status::Next { lock })

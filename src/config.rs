@@ -40,6 +40,117 @@ fn default_sessions() -> u32 {
     4
 }
 
+/// A one-off lock kept under a name, set again with one press from the lock
+/// panel or the tray menu.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedLock {
+    pub name: String,
+    /// Minutes until the PC locks.
+    pub lead_minutes: i64,
+    /// Minutes the PC stays locked.
+    pub locked_minutes: i64,
+    #[serde(default)]
+    pub strict: bool,
+    /// An emoji shown before the name and as its tray menu icon; empty for
+    /// none.
+    #[serde(default)]
+    pub emoji: String,
+}
+
+/// The most saved locks there can be: as many as fit across the lock panel.
+pub const MAX_SAVED_LOCKS: usize = 4;
+/// The longest name a saved lock can have, in characters.
+pub const SAVED_LOCK_NAME_MAX: usize = 20;
+/// The most characters a saved lock's emoji can hold. One emoji can take
+/// several, joined into one picture or given a skin tone.
+pub const SAVED_LOCK_EMOJI_MAX: usize = 8;
+
+/// Whether `ch` can be part of an emoji: a pictograph, symbol or enclosed
+/// character Windows' emoji panel offers, a regional indicator or skin tone,
+/// or the joiners, selectors and keycap mark that combine them.
+pub fn is_emoji_part(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1F000..=0x1FAFF
+            | 0x2190..=0x21FF
+            | 0x2300..=0x23FF
+            | 0x2460..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B00..=0x2BFF
+            | 0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x200D
+            | 0x20E3
+            | 0xFE0F
+            | 0xE0020..=0xE007F)
+}
+
+/// Whether `ch` is the key of a keycap emoji such as 1️⃣, which is that key
+/// followed by a selector and the keycap mark.
+pub fn is_keycap_key(ch: char) -> bool {
+    matches!(ch, '0'..='9' | '#' | '*')
+}
+
+/// The emoji of `typed`, or `None` when it holds anything else or more than
+/// [`SAVED_LOCK_EMOJI_MAX`] characters.
+pub fn clean_emoji(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    let chars: Vec<char> = typed.chars().collect();
+    let keycap = |i: usize| {
+        is_keycap_key(chars[i]) && matches!(chars.get(i + 1), Some('\u{FE0F}' | '\u{20E3}'))
+    };
+    let emoji = (0..chars.len()).all(|i| is_emoji_part(chars[i]) || keycap(i));
+    (emoji && chars.len() <= SAVED_LOCK_EMOJI_MAX).then(|| typed.to_string())
+}
+
+impl SavedLock {
+    /// Whether setting it needs a second thought: it either can't be
+    /// cancelled once set, being due within the cutoff, or it is strict.
+    pub fn needs_confirming(&self) -> bool {
+        self.strict || self.lead_minutes * 60_000 <= crate::lock::ONE_OFF_CUTOFF
+    }
+}
+
+fn default_saved_locks() -> Vec<SavedLock> {
+    vec![
+        SavedLock {
+            name: "Rest eyes".into(),
+            lead_minutes: 1,
+            locked_minutes: 2,
+            strict: false,
+            emoji: "\u{1F440}".into(),
+        },
+        SavedLock {
+            name: "Lunch".into(),
+            lead_minutes: 10,
+            locked_minutes: 30,
+            strict: false,
+            emoji: "\u{1F37D}".into(),
+        },
+    ]
+}
+
+/// Saved locks as the app can use them: named, within the one-off ranges and
+/// no more than [`MAX_SAVED_LOCKS`], whatever a hand-edited file says.
+pub fn clean_saved_locks(locks: &mut Vec<SavedLock>) {
+    let (lead, locked) = (crate::lock::ONE_OFF_LEAD, crate::lock::ONE_OFF_LOCKED);
+    locks.retain_mut(|l| {
+        l.name = l.name.trim().chars().take(SAVED_LOCK_NAME_MAX).collect();
+        l.lead_minutes = l.lead_minutes.clamp(lead.0, lead.1);
+        l.locked_minutes = l.locked_minutes.clamp(locked.0, locked.1);
+        l.emoji = clean_emoji(&l.emoji).unwrap_or_default();
+        !l.name.is_empty()
+    });
+    locks.truncate(MAX_SAVED_LOCKS);
+}
+
 impl Preset {
     pub fn duration_of(&self, phase: Phase) -> Duration {
         let mins = match phase {
@@ -389,6 +500,7 @@ pub struct MenuKeys {
     pub stop: String,
     pub start_break: String,
     pub preset: String,
+    pub lock_in: String,
     pub postpone_lock: String,
     pub skip_lock: String,
     pub end_lock: String,
@@ -396,6 +508,32 @@ pub struct MenuKeys {
     pub reset_window: String,
     pub settings: String,
     pub exit: String,
+}
+
+impl MenuKeys {
+    /// Clear the "Lock in..." key when another line already has it, as it can
+    /// in a file written before that line existed, where it takes its default.
+    fn free_lock_in(&mut self) {
+        let others = [
+            &self.start_focus,
+            &self.pause,
+            &self.skip,
+            &self.stop,
+            &self.start_break,
+            &self.preset,
+            &self.postpone_lock,
+            &self.skip_lock,
+            &self.end_lock,
+            &self.timer_window,
+            &self.reset_window,
+            &self.settings,
+            &self.exit,
+        ];
+        let taken = |k: &&String| k.trim().eq_ignore_ascii_case(self.lock_in.trim());
+        if !self.lock_in.trim().is_empty() && others.iter().any(taken) {
+            self.lock_in.clear();
+        }
+    }
 }
 
 impl Default for MenuKeys {
@@ -407,6 +545,7 @@ impl Default for MenuKeys {
             stop: "T".into(),
             start_break: "B".into(),
             preset: "E".into(),
+            lock_in: "K".into(),
             postpone_lock: "O".into(),
             skip_lock: "L".into(),
             end_lock: "D".into(),
@@ -470,6 +609,7 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub shortcuts: Shortcuts,
     pub lock: LockSettings,
+    pub saved_locks: Vec<SavedLock>,
 }
 
 impl Default for Config {
@@ -486,6 +626,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             shortcuts: Shortcuts::default(),
             lock: LockSettings::default(),
+            saved_locks: default_saved_locks(),
         }
     }
 }
@@ -557,6 +698,8 @@ impl Config {
                     c.presets = default_presets();
                 }
                 c.lock.clamp();
+                clean_saved_locks(&mut c.saved_locks);
+                c.shortcuts.menu.free_lock_in();
                 (c, false)
             }
             Err(e) => {

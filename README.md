@@ -104,6 +104,39 @@ and your password always work.
 The lock only happens while the app is running, so turn on **Start with
 Windows**.
 
+### Lock once
+
+To lock the PC once, choose **Lock in...** in the tray menu. Pick how soon it
+locks, from 1 minute to 12 hours, how long it stays locked, from 1 minute to 2
+hours, and whether it is **Strict**. The panel shows when the PC locks and when it unlocks before you
+set it.
+
+The timer window counts down to the lock and shows how long it lasts. You can
+cancel or postpone the lock until 5 minutes before it, from the tray menu or
+the card over the timer window. Five minutes before, a warning opens, and in
+the last minute the timer window counts the seconds. A lock set 5 minutes
+or less ahead can't be cancelled.
+
+A one-off lock doesn't change your end-of-day locks. Setting a new one replaces
+the one already set, until 5 minutes before it.
+
+#### Saved locks
+
+Locks you set often can be kept as buttons. In the **Lock in...** panel, set the
+lengths, press **+ Save** and type a name. The button then sets that lock with
+one press, and it also appears in the tray menu under **Lock in...**.
+
+Right-click a button to rename it, update it to what the panel shows, or delete
+it. You can also edit them under **Saved locks** on the PC lock page of
+Settings; clear a name there to remove that lock. There is room for four.
+
+A button can carry an emoji, shown before its name and beside it in the tray
+menu. While typing the name, press the box to its left to pick one from a short
+list, or press **Win + .** to type any emoji.
+
+A saved lock that couldn't be cancelled once set, because it locks within 5
+minutes, or that is strict, asks before it is set.
+
 ## Shortcuts
 
 | Action | Default |
@@ -125,6 +158,7 @@ taskbar-focus --start                  # also --break, --pause, --resume, --stop
 taskbar-focus --status                 # the timer and the next PC lock
 taskbar-focus --status --json          # the same, as JSON
 taskbar-focus --postpone-lock 15       # also --skip-lock, --end-locked-period
+taskbar-focus --lock-in 30 --for 15    # lock once, 30 min from now, for 15 min
 taskbar-focus --hide-timer             # also --show-timer, --reset-timer, --settings
 taskbar-focus --list-settings          # every setting as name = value
 taskbar-focus --get lock.friday.time

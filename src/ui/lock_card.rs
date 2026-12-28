@@ -77,7 +77,17 @@ impl Content {
                 format!("PC locks at {at}"),
                 "The cutoff has passed, so it can no longer be postponed or skipped.".into(),
             ),
-            CardKind::Upcoming => ("PC locks soon".into(), format!("It locks at {at}.")),
+            CardKind::Upcoming => match card.one_off_for {
+                Some(locked) => (
+                    format!("PC locks at {at}"),
+                    format!(
+                        "It stays locked for {} min, until {}. It can no longer be cancelled.",
+                        locked / 60_000,
+                        format_when(card.at + locked, now)
+                    ),
+                ),
+                None => ("PC locks soon".into(), format!("It locks at {at}.")),
+            },
             CardKind::Late => (
                 format!("PC locks in {seconds} s"),
                 format!("The lock was due at {at}."),
@@ -345,15 +355,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
         };
         let rc = button_rect(i, count);
         let split = st.content.split == Some(i);
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old_brush = SelectObject(hdc, brush.into());
-        let old_pen = SelectObject(hdc, pen.into());
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(pen.into());
+        crate::ui::fluent::round_rect(hdc, rc, rgb(0x22, 0x20, 0x1E), color, color, 10);
         let label_rc = match split {
             true => paint_arrow(hdc, rc),
             false => rc,

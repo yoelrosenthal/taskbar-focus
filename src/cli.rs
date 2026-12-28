@@ -39,8 +39,15 @@ pub enum Command {
     /// Postpone today's PC lock by these minutes, or by the longest
     /// postponement.
     PostponeLock(Option<i64>),
-    /// Skip the coming PC lock, or the late-return warning's lock.
+    /// Skip the coming PC lock, or the late-return warning's lock. A one-off
+    /// lock is cancelled.
     SkipLock,
+    /// Set a one-off lock: lock in `lead` minutes, keep locked for `locked`.
+    LockIn {
+        lead: i64,
+        locked: i64,
+        strict: bool,
+    },
     EndLockedPeriod,
     OpenSettings,
     ShowTimer,
@@ -80,6 +87,14 @@ impl Command {
             Command::PostponeLock(None) => "postpone-lock".into(),
             Command::PostponeLock(Some(m)) => format!("postpone-lock:{m}"),
             Command::SkipLock => "skip-lock".into(),
+            Command::LockIn {
+                lead,
+                locked,
+                strict,
+            } => format!(
+                "lock-in:{lead}:{locked}{}",
+                if *strict { ":strict" } else { "" }
+            ),
             Command::EndLockedPeriod => "end-locked-period".into(),
             Command::OpenSettings => "settings".into(),
             Command::ShowTimer => "show-timer".into(),
@@ -125,6 +140,21 @@ impl Command {
                 let (verb, rest) = other.split_once(':')?;
                 match verb {
                     "postpone-lock" => Command::PostponeLock(Some(rest.parse().ok()?)),
+                    "lock-in" => {
+                        let mut parts = rest.split(':');
+                        let lead = parts.next()?.parse().ok()?;
+                        let locked = parts.next()?.parse().ok()?;
+                        let strict = match (parts.next(), parts.next()) {
+                            (None, None) => false,
+                            (Some("strict"), None) => true,
+                            _ => return None,
+                        };
+                        Command::LockIn {
+                            lead,
+                            locked,
+                            strict,
+                        }
+                    }
                     "preset" => Command::Preset(rest.to_string()),
                     "get" => Command::GetSetting(rest.to_string()),
                     "set" => {
@@ -193,7 +223,11 @@ PC LOCK:
                         5, 10, ... up to the longest postponement, which is the
                         default
     --skip-lock         Skip the next PC lock, or the lock of a late-return
-                        warning
+                        warning. A one-off lock is cancelled
+    --lock-in <MINUTES> [--for <MINUTES>] [--strict]
+                        Lock the PC once, MINUTES from now (1 to 720), and
+                        keep it locked for --for minutes (1 to 120, default
+                        15). It can be cancelled until 5 minutes before
     --end-locked-period End the locked period after an early unlock
 
 With strict focus, stopping or skipping a running focus session asks on screen
@@ -226,6 +260,7 @@ EXAMPLES:
     taskbar-focus.exe --start
     taskbar-focus.exe --status --json
     taskbar-focus.exe --postpone-lock 15
+    taskbar-focus.exe --lock-in 30 --for 15
     taskbar-focus.exe --get lock.cutoff_minutes
     taskbar-focus.exe --set behavior.auto_start_break false
     taskbar-focus.exe --set lock.friday.time 17:30
@@ -269,6 +304,7 @@ where
             },
         },
         "--skip-lock" => Command::SkipLock,
+        "--lock-in" => lock_in(&mut it)?,
         "--end-locked-period" => Command::EndLockedPeriod,
         "--settings" => Command::OpenSettings,
         "--show-timer" => Command::ShowTimer,
@@ -334,6 +370,53 @@ where
     Ok(cmd)
 }
 
+/// The rest of `--lock-in MINUTES [--for MINUTES] [--strict]`.
+fn lock_in<I, S>(it: &mut std::iter::Peekable<I>) -> Result<Command, ParseError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let example = "taskbar-focus.exe --lock-in 30 --for 15";
+    let minutes = |value: Option<S>, flag: &str| -> Result<i64, ParseError> {
+        let value = value
+            .ok_or_else(|| ParseError(format!("{flag} needs a number of minutes\n  {example}")))?;
+        value
+            .as_ref()
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|m| *m > 0)
+            .ok_or_else(|| {
+                ParseError(format!(
+                    "{flag} takes a number of minutes, not `{}`\n  {example}",
+                    value.as_ref()
+                ))
+            })
+    };
+    let lead = minutes(it.next(), "--lock-in")?;
+    let mut locked = None;
+    let mut strict = false;
+    while let Some(flag) = it.next_if(|a| matches!(a.as_ref(), "--for" | "--strict")) {
+        match flag.as_ref() {
+            "--strict" => strict = true,
+            _ if locked.is_some() => {
+                return Err(ParseError(format!(
+                    "--for may only be given once\n  {example}"
+                )))
+            }
+            _ => locked = Some(minutes(it.next(), "--for")?),
+        }
+    }
+    Ok(Command::LockIn {
+        lead,
+        locked: locked.unwrap_or(DEFAULT_LOCKED_MINUTES),
+        strict,
+    })
+}
+
+/// How long `--lock-in` keeps the PC locked when `--for` is not given.
+const DEFAULT_LOCKED_MINUTES: i64 = 15;
+
 /// The next argument, or `what` as the error when it is missing or blank.
 fn needed<I, S>(it: &mut I, what: &str) -> Result<String, ParseError>
 where
@@ -365,6 +448,16 @@ mod tests {
             Command::PostponeLock(None),
             Command::PostponeLock(Some(15)),
             Command::SkipLock,
+            Command::LockIn {
+                lead: 30,
+                locked: 15,
+                strict: false,
+            },
+            Command::LockIn {
+                lead: 1,
+                locked: 1,
+                strict: true,
+            },
             Command::EndLockedPeriod,
             Command::OpenSettings,
             Command::ShowTimer,

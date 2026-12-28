@@ -309,15 +309,7 @@ unsafe fn paint_button(hdc: HDC, st: &OverlayState) {
     } else {
         st.accent
     };
-    let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, fill);
-    let old_brush = SelectObject(hdc, brush.into());
-    let old_pen = SelectObject(hdc, pen.into());
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
+    crate::ui::fluent::round_rect(hdc, rc, rgb(0x22, 0x20, 0x1E), fill, fill, 10);
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, rgb(0xFF, 0xFF, 0xFF));

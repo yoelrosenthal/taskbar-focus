@@ -45,7 +45,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{Config, LengthPreset, Preset, Shortcuts, WakePolicy};
+use crate::config::{
+    Config, LengthPreset, Preset, SavedLock, Shortcuts, WakePolicy, MAX_SAVED_LOCKS,
+    SAVED_LOCK_EMOJI_MAX, SAVED_LOCK_NAME_MAX,
+};
 use crate::lock::settings::{ClockTime, DayLock, LockSettings};
 use crate::os::localtime::{day_halves, DAY_NAMES};
 use crate::ui::app::App;
@@ -121,6 +124,12 @@ const ID_LOCK_MINUTE: usize = 300;
 const ID_LOCK_HALF: usize = 310;
 const ID_LOCK_NUMBER: usize = 200;
 const ID_AUTOSTART: usize = 210;
+/// A saved lock's name, lengths and strict switch: these plus its slot.
+const ID_SAVED_NAME: usize = 400;
+const ID_SAVED_LEAD: usize = 410;
+const ID_SAVED_LOCKED: usize = 420;
+const ID_SAVED_STRICT: usize = 430;
+const ID_SAVED_EMOJI: usize = 440;
 const ID_KEYS: usize = 220;
 /// The first of the shortcut fields, one for each of [`shortcuts::ALL`].
 const ID_KEY: usize = 230;
@@ -286,6 +295,10 @@ const SPIN_REPEAT: u32 = 60;
 const COLON_W: i32 = 12;
 /// Width of the AM/PM drop-down.
 const HALF_W: i32 = 76;
+/// Width of a saved lock's name box, and of each of its minute boxes.
+const SAVED_NAME_W: i32 = 166;
+const SAVED_EMOJI_W: i32 = 44;
+const SAVED_MINUTES_W: i32 = 60;
 /// Space between neighbouring cards.
 const GAP: i32 = 4;
 /// Extra left inset of an option nested under the switch that governs it.
@@ -317,6 +330,8 @@ enum Kind {
     Note,
     /// A weekday: its switch, lock time and strict switch on one line.
     Day,
+    /// A saved lock: its name, lengths and strict switch on one line.
+    Saved,
 }
 
 /// How a static control wants to be painted: which surface it sits on, and
@@ -353,6 +368,8 @@ struct Item {
     desc: HWND,
     /// The lock time and strict switch of a [`Kind::Day`], otherwise invalid.
     day: DayControls,
+    /// The lengths and strict switch of a [`Kind::Saved`], otherwise invalid.
+    saved: SavedControls,
     /// The glyph drawn in the card's icon column. Empty for rows with no card.
     icon: &'static str,
     /// Extra left inset, used to nest options under the switch that governs
@@ -380,6 +397,33 @@ struct DayControls {
 impl DayControls {
     fn all(&self) -> [HWND; 5] {
         [self.hour, self.colon, self.minute, self.half, self.strict]
+    }
+}
+
+/// The controls of a saved lock's row after its name, with the words between
+/// them.
+#[derive(Clone, Copy, Default)]
+struct SavedControls {
+    emoji: HWND,
+    lead: HWND,
+    lead_word: HWND,
+    locked: HWND,
+    locked_word: HWND,
+    minutes_word: HWND,
+    strict: HWND,
+}
+
+impl SavedControls {
+    fn all(&self) -> [HWND; 7] {
+        [
+            self.emoji,
+            self.lead,
+            self.lead_word,
+            self.locked,
+            self.locked_word,
+            self.minutes_word,
+            self.strict,
+        ]
     }
 }
 
@@ -1069,6 +1113,98 @@ impl Rows {
         });
     }
 
+    /// One slot for a saved lock, on a single line. An empty name leaves the
+    /// slot unused.
+    unsafe fn saved_lock(&mut self, slot: usize, lock: Option<&SavedLock>) {
+        let emoji = self.edit(ID_SAVED_EMOJI + slot, "", SAVED_EMOJI_W);
+        SendMessageW(
+            emoji,
+            EM_LIMITTEXT,
+            Some(WPARAM(2 * SAVED_LOCK_EMOJI_MAX)),
+            None,
+        );
+        let emoji_cue = wide("\u{263A}");
+        SendMessageW(
+            emoji,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(emoji_cue.as_pcwstr().0 as isize)),
+        );
+        tip(
+            self.tooltip,
+            emoji,
+            "An emoji for the button and the tray menu. Press Win + . to pick one.",
+        );
+        let name = self.edit(ID_SAVED_NAME + slot, "", SAVED_NAME_W);
+        SendMessageW(name, EM_LIMITTEXT, Some(WPARAM(SAVED_LOCK_NAME_MAX)), None);
+        let cue = wide("Add a saved lock");
+        SendMessageW(
+            name,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(cue.as_pcwstr().0 as isize)),
+        );
+        tip(
+            self.tooltip,
+            name,
+            "Shown on the button. Clear the name to remove this saved lock.",
+        );
+        let word = |text: &str| {
+            let h = ctl(
+                self.pane,
+                WC_STATICW,
+                text,
+                WINDOW_STYLE(SS_CENTER.0),
+                0,
+                0,
+                40,
+                EDIT_H,
+                0,
+                self.font,
+            );
+            painted_as(h, paint_as::CARD);
+            h
+        };
+        let minutes = |id: usize, help: &str| {
+            let e = self.edit(id, "", SAVED_MINUTES_W);
+            SetWindowLongW(e, GWL_STYLE, GetWindowLongW(e, GWL_STYLE) | ES_NUMBER);
+            SendMessageW(e, EM_LIMITTEXT, Some(WPARAM(3)), None);
+            tip(self.tooltip, e, help);
+            e
+        };
+        let controls = SavedControls {
+            emoji,
+            lead_word: word("in"),
+            lead: minutes(
+                ID_SAVED_LEAD + slot,
+                "Minutes until the PC locks, from 1 to 720.",
+            ),
+            locked_word: word("min, for"),
+            locked: minutes(
+                ID_SAVED_LOCKED + slot,
+                "Minutes the PC stays locked, from 1 to 120.",
+            ),
+            minutes_word: word("min"),
+            strict: self.switch(ID_SAVED_STRICT + slot, "Strict", false, 104),
+        };
+        tip(
+            self.tooltip,
+            controls.strict,
+            "Once it can no longer be cancelled, Exit is refused until it unlocks.",
+        );
+        fill_saved_slot(self.pane, slot, lock);
+        self.push(Row {
+            kind: Kind::Saved,
+            hwnd: name,
+            saved: controls,
+            ctl_h: FIELD_H,
+            label: "Saved lock",
+            description: "name emoji lock in minutes for strict button",
+            help: "",
+            ..Row::default()
+        });
+    }
+
     unsafe fn note(&mut self, text: &str) {
         let h = ctl(
             self.pane,
@@ -1155,6 +1291,7 @@ impl Rows {
             caption: row.caption,
             desc: row.desc,
             day: row.day,
+            saved: row.saved,
             icon: row.icon,
             indent: row.indent,
             ctl_h: row.ctl_h,
@@ -1169,6 +1306,7 @@ struct Row<'a> {
     caption: HWND,
     desc: HWND,
     day: DayControls,
+    saved: SavedControls,
     icon: &'static str,
     indent: i32,
     ctl_h: i32,
@@ -1185,6 +1323,7 @@ impl Default for Row<'_> {
             caption: HWND::default(),
             desc: HWND::default(),
             day: DayControls::default(),
+            saved: SavedControls::default(),
             icon: "",
             indent: 0,
             ctl_h: 0,
@@ -1767,6 +1906,14 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     for index in 0..7 {
         r.day(index, cfg.lock.day(index));
     }
+    r.header(PAGE_LOCK, "Saved locks");
+    r.note(
+        "Each one is a button in the Lock the PC panel and a line in the tray menu, \
+         and sets a one-off lock with one press.",
+    );
+    for slot in 0..MAX_SAVED_LOCKS {
+        r.saved_lock(slot, cfg.saved_locks.get(slot));
+    }
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         match i {
             0 => r.header(PAGE_LOCK, "Timing"),
@@ -1869,6 +2016,7 @@ unsafe fn hide(it: &Item) {
     for h in [it.hwnd, it.caption, it.desc]
         .into_iter()
         .chain(it.day.all())
+        .chain(it.saved.all())
     {
         if !h.is_invalid() {
             let _ = ShowWindow(h, SW_HIDE);
@@ -1989,6 +2137,29 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             show(d.half, x, control_y, HALF_W, 240);
             centre_closed_dropdown(d.half, x, control_y);
             show(d.strict, right - 16 - 104, control_y, 104, FIELD_H);
+            let bottom = y + card_h;
+            (bottom + GAP, Some(card(y, bottom)))
+        }
+        Kind::Saved => {
+            let card_h = FIELD_H + 20;
+            let control_y = y + 10;
+            let text_y = y + (card_h - EDIT_H) / 2;
+            let s = &it.saved;
+            let mut x = left + 16;
+            text_box(s.emoji, false, x, control_y, SAVED_EMOJI_W);
+            x += SAVED_EMOJI_W + 4;
+            text_box(it.hwnd, false, x, control_y, SAVED_NAME_W);
+            x += SAVED_NAME_W + 4;
+            show(s.lead_word, x, text_y, 28, EDIT_H);
+            x += 28;
+            text_box(s.lead, false, x, control_y, SAVED_MINUTES_W);
+            x += SAVED_MINUTES_W + 4;
+            show(s.locked_word, x, text_y, 64, EDIT_H);
+            x += 64;
+            text_box(s.locked, false, x, control_y, SAVED_MINUTES_W);
+            x += SAVED_MINUTES_W + 2;
+            show(s.minutes_word, x, text_y, 30, EDIT_H);
+            show(s.strict, right - 16 - 104, control_y, 104, FIELD_H);
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
         }
@@ -2300,7 +2471,8 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
             &fluent::switch(x, y, on, look, st.accent),
         );
         let day_switch = (ID_LOCK_DAY..ID_LOCK_DAY + 7).contains(&id);
-        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id);
+        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id)
+            || (ID_SAVED_STRICT..ID_SAVED_STRICT + MAX_SAVED_LOCKS).contains(&id);
         if !day_switch {
             if !strict {
                 label = if on { "On" } else { "Off" }.encode_utf16().collect();
@@ -2840,6 +3012,88 @@ unsafe fn read_lock(pane: HWND, lock: &mut LockSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Read the saved-lock slots, skipping those with no name, or say what is
+/// wrong with one.
+unsafe fn read_saved_locks(pane: HWND) -> Result<Vec<SavedLock>, String> {
+    let mut saved = Vec::new();
+    for slot in 0..MAX_SAVED_LOCKS {
+        let name = text_of(pane, ID_SAVED_NAME + slot).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let minutes = |id: usize, (min, max): (i64, i64), what: &str| {
+            text_of(pane, id)
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .ok_or_else(|| {
+                    format!("The saved lock \"{name}\" needs {what} from {min} to {max} minutes.")
+                })
+        };
+        saved.push(SavedLock {
+            lead_minutes: minutes(
+                ID_SAVED_LEAD + slot,
+                crate::lock::ONE_OFF_LEAD,
+                "a lock-in time",
+            )?,
+            locked_minutes: minutes(
+                ID_SAVED_LOCKED + slot,
+                crate::lock::ONE_OFF_LOCKED,
+                "a locked time",
+            )?,
+            strict: checked(pane, ID_SAVED_STRICT + slot),
+            emoji: crate::config::clean_emoji(&text_of(pane, ID_SAVED_EMOJI + slot)).ok_or_else(
+                || {
+                    format!(
+                        "The emoji of \"{name}\" can only hold one emoji. Press Win + . to pick one."
+                    )
+                },
+            )?,
+            name,
+        });
+    }
+    Ok(saved)
+}
+
+/// Put `lock` into a saved-lock slot, or empty the slot for `None`.
+unsafe fn fill_saved_slot(pane: HWND, slot: usize, lock: Option<&SavedLock>) {
+    let set_text = |id: usize, text: &str| {
+        if let Ok(h) = GetDlgItem(Some(pane), id as i32) {
+            let _ = SetWindowTextW(h, wide(text).as_pcwstr());
+        }
+    };
+    let (name, lead, locked, strict, emoji) = match lock {
+        Some(l) => (
+            l.name.clone(),
+            l.lead_minutes.to_string(),
+            l.locked_minutes.to_string(),
+            l.strict,
+            l.emoji.clone(),
+        ),
+        None => Default::default(),
+    };
+    set_text(ID_SAVED_EMOJI + slot, &emoji);
+    set_text(ID_SAVED_NAME + slot, &name);
+    set_text(ID_SAVED_LEAD + slot, &lead);
+    set_text(ID_SAVED_LOCKED + slot, &locked);
+    set_checked(pane, ID_SAVED_STRICT + slot, strict);
+}
+
+/// Show `saved` in an open Settings window, after the lock panel changed them.
+pub fn show_saved_locks(hwnd: HWND, saved: &[SavedLock]) {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+        if ptr.is_null() {
+            return;
+        }
+        let pane = (*ptr).pane;
+        for slot in 0..MAX_SAVED_LOCKS {
+            fill_saved_slot(pane, slot, saved.get(slot));
+        }
+    }
+}
+
 unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
     let pane = st.pane;
     let app = &mut *st.app;
@@ -2847,6 +3101,7 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
 
     let idx = st.current.min(st.presets.len().saturating_sub(1));
     read_lock(pane, &mut cfg.lock)?;
+    cfg.saved_locks = read_saved_locks(pane)?;
     let edited = read_preset(pane, &st.presets[idx])
         .map_err(|field| format!("\"{field}\" needs a number greater than zero."))?;
     if save_as_new && !st.presets.iter().any(|p| p.name == edited.name) {
@@ -3002,6 +3257,9 @@ unsafe fn restore_defaults(st: &mut State) {
     }
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         set_text(ID_LOCK_NUMBER + i, &(n.get)(&d.lock).to_string());
+    }
+    for slot in 0..MAX_SAVED_LOCKS {
+        fill_saved_slot(pane, slot, d.saved_locks.get(slot));
     }
     set_checked(pane, ID_KEYS, d.shortcuts.enabled);
     for (i, key) in shortcuts::ALL.iter().enumerate() {

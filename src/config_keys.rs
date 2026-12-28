@@ -79,6 +79,19 @@ pub fn set(
             "{key} takes a 24-hour time, not `{value}`\n  taskbar-focus.exe --set {key} 17:30"
         )));
     }
+    if key.starts_with("saved_locks.")
+        && key.ends_with(".emoji")
+        && crate::config::clean_emoji(value).is_none()
+    {
+        return Err(KeyError(format!(
+            "{key} takes one emoji, not `{value}`\n  taskbar-focus.exe --set {key} \u{2615}"
+        )));
+    }
+    if key.starts_with("saved_locks.") && key.ends_with(".name") && value.trim().is_empty() {
+        return Err(KeyError(format!(
+            "{key} cannot be empty; remove a saved lock in Settings or the lock panel"
+        )));
+    }
     let mut changed = with_value(config, key, value)?;
     keep_active_preset(config, &mut changed, key)?;
     refuse_clamped(&changed, key, value)?;
@@ -233,6 +246,7 @@ fn with_value(config: &Config, key: &str, value: &str) -> Result<Config, KeyErro
         changed.presets = config.presets.clone();
     }
     changed.lock.clamp();
+    crate::config::clean_saved_locks(&mut changed.saved_locks);
     Ok(changed)
 }
 

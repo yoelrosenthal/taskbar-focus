@@ -3,9 +3,12 @@
 
 use super::{Orchestrator, UiEvent};
 use crate::config::Config;
-use crate::lock::settings::{postpone_lengths, Day};
+use crate::lock::settings::postpone_lengths;
 use crate::lock::store::Loaded;
-use crate::lock::{Card, Effect, Engine, Glance, LockState, Saved, Session, Status};
+use crate::lock::{
+    Card, Effect, Engine, Glance, Key, LockState, OneOffRefusal, Saved, Session, Status,
+    ONE_OFF_LEAD, ONE_OFF_LOCKED,
+};
 use crate::os::localtime::{format_when, Local};
 use crate::os::lock::moment;
 use crate::timer::Cmd;
@@ -22,6 +25,10 @@ const FLASH_FOR: i64 = 4_000;
 pub enum Flash {
     /// Postponed to this instant, in Unix ms.
     Postponed {
+        lock: i64,
+    },
+    /// A one-off lock was set for this instant, in Unix ms.
+    Set {
         lock: i64,
     },
     Skipped,
@@ -229,10 +236,45 @@ impl Orchestrator {
             .apply_settings(&self.config.lock, moment(), &Local)
     }
 
+    /// Set a one-off lock `lead` minutes from now that keeps the PC locked for
+    /// `locked` minutes.
+    pub fn lock_once(&mut self, lead: i64, locked: i64, strict: bool) -> Vec<UiEvent> {
+        let now = moment();
+        let set = self
+            .lock
+            .engine
+            .lock_once(lead, locked, strict, now, &Local);
+        let why = match set {
+            Ok(()) => None,
+            Err(OneOffRefusal::OutOfRange) => Some(format!(
+                "It can lock in {} to {} minutes, and stay locked for {} to {} minutes.",
+                ONE_OFF_LEAD.0, ONE_OFF_LEAD.1, ONE_OFF_LOCKED.0, ONE_OFF_LOCKED.1
+            )),
+            Err(OneOffRefusal::AlreadySet) => Some(
+                "A one-off lock is already past its cutoff or in force. Set another once it is over."
+                    .into(),
+            ),
+        };
+        if let Some(why) = why {
+            return vec![refusal("Lock not set", &why)];
+        }
+        crate::audit::log(&format!(
+            "lock: one-off lock set in {lead} min for {locked} min{}",
+            if strict { ", strict" } else { "" }
+        ));
+        self.lock.flash = Some((
+            Flash::Set {
+                lock: now.wall + lead * 60_000,
+            },
+            now.tick,
+        ));
+        self.after_lock_change()
+    }
+
     /// Postpone the coming lock, or only the one the user was shown, by
     /// `minutes` or by the longest postponement.
-    pub fn postpone_lock(&mut self, day: Option<Day>, minutes: Option<i64>) -> Vec<UiEvent> {
-        if !self.lock.engine.postpone(day, minutes, moment(), &Local) {
+    pub fn postpone_lock(&mut self, key: Option<Key>, minutes: Option<i64>) -> Vec<UiEvent> {
+        if !self.lock.engine.postpone(key, minutes, moment(), &Local) {
             let why = match (self.lock_status(), minutes) {
                 (
                     Status::Open {
@@ -258,8 +300,10 @@ impl Orchestrator {
         self.after_lock_change()
     }
 
-    pub fn skip_lock(&mut self, day: Option<Day>) -> Vec<UiEvent> {
-        if !self.lock.engine.skip(day, moment(), &Local) {
+    /// Skip the coming lock, or only the one the user was shown. A one-off
+    /// lock is cancelled.
+    pub fn skip_lock(&mut self, key: Option<Key>) -> Vec<UiEvent> {
+        if !self.lock.engine.skip(key, moment(), &Local) {
             return vec![refusal("Lock not skipped", &self.why_not_adjustable())];
         }
         crate::audit::log("lock: skipped");
@@ -306,7 +350,7 @@ impl Orchestrator {
         let now = moment();
         match self.lock_status() {
             Status::Open { left: 0, .. } => "No postponements are left for this lock.".into(),
-            Status::CutoffPassed { lock } => format!(
+            Status::CutoffPassed { lock, .. } => format!(
                 "The cutoff has passed. The PC locks at {}.",
                 format_when(lock, now.wall)
             ),
@@ -363,10 +407,11 @@ impl Orchestrator {
         (moment().tick - at < FLASH_FOR).then_some(flash)
     }
 
-    /// The last attempt to save the lock state failed, so a change to it would
-    /// be forgotten if the app restarted.
+    /// The last attempt to save the lock state failed, or the saved state
+    /// could not be read and so is never replaced, so a change to it would be
+    /// forgotten if the app restarted.
     pub fn lock_unsaved(&self) -> bool {
-        self.lock.save_failed.is_some()
+        self.lock.save_failed.is_some() || self.lock.read_only
     }
 
     /// A strict lock's cutoff has passed and its locked period has not ended,

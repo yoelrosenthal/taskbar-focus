@@ -645,6 +645,9 @@ struct LockView {
     strict: bool,
     /// Keep the phase name in front of the chip while both fit.
     keep_phase: bool,
+    /// A one-off lock's length outranks the phase name: the chip drops the
+    /// phase before it drops the length, the last and shortest text.
+    length_first: bool,
     /// Text after the chip, such as the timer during the last minute, longest
     /// first.
     trailing: Vec<String>,
@@ -669,6 +672,7 @@ fn plain_chip(look: ChipLook, texts: Vec<String>) -> LockView {
         fill: None,
         strict: false,
         keep_phase: false,
+        length_first: false,
         trailing: Vec::new(),
         clock: None,
         urgent: false,
@@ -699,6 +703,19 @@ fn minutes_text(ms: i64) -> String {
         0..=99 => format!("{minutes}m"),
         _ => format!("{}h {}m", minutes / 60, minutes % 60),
     }
+}
+
+/// A one-off lock as the chip says it, longest first: how long until it locks,
+/// then how long it keeps the PC locked, as in "in 29m · 15m".
+fn one_off_texts(left: i64, locked: i64, with_in: bool) -> Vec<String> {
+    let (left, locked) = (minutes_text(left), minutes_text(locked));
+    let both = format!("{left} \u{b7} {locked}");
+    let mut texts = Vec::new();
+    if with_in {
+        texts.push(format!("in {both}"));
+    }
+    texts.extend([both, left]);
+    texts
 }
 
 /// Seconds until `ms` has passed, as `m:ss`.
@@ -755,11 +772,20 @@ fn lock_view(
         return Some(plain_chip(ChipLook::Quiet, vec!["Skipped".into()]));
     }
     let mut v = match glance? {
-        Glance::Ahead { lock, strict } => {
-            let mut v = plain_chip(ChipLook::Quiet, time_texts(None, lock));
+        Glance::Ahead {
+            lock,
+            strict,
+            one_off_for,
+        } => {
+            let texts = match one_off_for {
+                Some(locked) => one_off_texts(lock - now, locked, true),
+                None => time_texts(None, lock),
+            };
+            let mut v = plain_chip(ChipLook::Quiet, texts);
             v.fill = day_bar(lock);
             v.strict = strict;
             v.keep_phase = true;
+            v.length_first = one_off_for.is_some();
             v
         }
         Glance::Cutoff {
@@ -773,8 +799,16 @@ fn lock_view(
             v.strict = strict;
             v
         }
-        Glance::Fixed { lock, strict } => {
-            let mut v = plain_chip(ChipLook::Solid, vec![minutes_text(lock - now)]);
+        Glance::Fixed {
+            lock,
+            strict,
+            one_off_for,
+        } => {
+            let texts = match one_off_for {
+                Some(locked) => one_off_texts(lock - now, locked, false),
+                None => vec![minutes_text(lock - now)],
+            };
+            let mut v = plain_chip(ChipLook::Solid, texts);
             v.strict = strict;
             v
         }
@@ -799,7 +833,7 @@ fn lock_view(
             v
         }
     };
-    if let (Some(Flash::Postponed { lock }), true) = (flash, v.show_chip) {
+    if let (Some(Flash::Postponed { lock } | Flash::Set { lock }), true) = (flash, v.show_chip) {
         v.texts = time_texts(Some("Lock"), lock);
         v.fit.0 = v.texts.first().map(|t| widest(t));
         v.keep_phase = false;
@@ -896,7 +930,11 @@ unsafe fn choose_chip_line(
     let mut options: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
     let first_trailing = lock.trailing.first().cloned();
     if lock.keep_phase {
-        for t in &lock.texts {
+        let with_phase = match lock.length_first {
+            true => lock.texts.len().saturating_sub(1),
+            false => lock.texts.len(),
+        };
+        for t in lock.texts.iter().take(with_phase) {
             options.push((phase_name.clone(), Some(t.clone()), first_trailing.clone()));
         }
     }

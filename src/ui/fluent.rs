@@ -6,14 +6,15 @@
 //! times its size onto the colour it will sit on, then scaled down with
 //! averaging. Text is drawn afterwards at normal size, so it keeps ClearType.
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetDC,
-    GetStockObject, GetTextFaceW, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HALFTONE, HBITMAP, HDC, HFONT, LOGFONTW, NULL_PEN, SRCCOPY, TRANSPARENT,
+    GetStockObject, GetTextExtentPoint32W, GetTextFaceW, ReleaseDC, RoundRect, SelectObject,
+    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC, HFONT, LOGFONTW, NULL_PEN, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
@@ -128,6 +129,36 @@ pub unsafe fn smooth(hdc: HDC, area: RECT, background: u32, shapes: &[Shape]) {
     SelectObject(big, old_bitmap);
     let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(big);
+}
+
+/// A colour as [`Shape`] takes it, `0xRRGGBB`.
+pub fn hex(colour: COLORREF) -> u32 {
+    let bgr = colour.0;
+    ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF)
+}
+
+/// A rounded rectangle filled with `fill`, its corners smoothed into
+/// `behind`, with a one-pixel edge when `edge` differs from `fill`. `round` is
+/// the width of the corners' curve, as for `RoundRect`. It keeps to the
+/// clipping region of `hdc`.
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+pub unsafe fn round_rect(
+    hdc: HDC,
+    rc: RECT,
+    behind: COLORREF,
+    fill: COLORREF,
+    edge: COLORREF,
+    round: i32,
+) {
+    let shape = Shape::Rounded {
+        rect: rc,
+        radius: round / 2,
+        fill: hex(fill),
+        edge: (edge != fill).then(|| hex(edge)),
+    };
+    smooth(hdc, rc, hex(behind), &[shape]);
 }
 
 pub const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -373,8 +404,13 @@ pub fn set_face(lf: &mut LOGFONTW, name: &str) {
 ///
 /// Menus keep the bitmap they are given, so each glyph and colour is drawn
 /// once and kept for the life of the process. A failed drawing is not kept,
-/// so the next menu tries again.
+/// so the next menu tries again. An empty glyph has no bitmap. A glyph outside
+/// the icon font's private range, such as an emoji, is drawn from Segoe UI
+/// Emoji in the same single colour.
 pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
+    if glyph.is_empty() {
+        return HBITMAP::default();
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     static CACHE: Mutex<Option<HashMap<(String, u32), isize>>> = Mutex::new(None);
@@ -423,7 +459,13 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
         lfQuality: ANTIALIASED_QUALITY,
         ..Default::default()
     };
-    let font = icon_font(&base);
+    let font = match glyph
+        .chars()
+        .all(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
+    {
+        true => icon_font(&base),
+        false => emoji_font(dc, &base, glyph, big),
+    };
     let old_font = SelectObject(dc, font.into());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, rgb(0xFFFFFF));
@@ -456,6 +498,27 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
     let _ = DeleteDC(dc);
     let _ = DeleteObject(large.into());
     bitmap.0 as isize
+}
+
+/// Segoe UI Emoji at the largest size at which `glyph` fits a square of
+/// `side` pixels. Its emoji are wider and taller than the size asked for, so
+/// at that size they would be cut off.
+unsafe fn emoji_font(dc: HDC, base: &LOGFONTW, glyph: &str, side: i32) -> HFONT {
+    let mut lf = *base;
+    set_face(&mut lf, "Segoe UI Emoji");
+    let font = CreateFontIndirectW(&lf);
+    let text: Vec<u16> = glyph.encode_utf16().collect();
+    let old = SelectObject(dc, font.into());
+    let mut size = SIZE::default();
+    let measured = GetTextExtentPoint32W(dc, &text, &mut size).as_bool();
+    SelectObject(dc, old);
+    let largest = size.cx.max(size.cy);
+    if !measured || largest <= side {
+        return font;
+    }
+    let _ = DeleteObject(font.into());
+    lf.lfHeight = base.lfHeight * side / largest;
+    CreateFontIndirectW(&lf)
 }
 
 /// The brightest channel of a pixel drawn white on black.

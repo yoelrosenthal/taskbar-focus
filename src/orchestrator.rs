@@ -202,6 +202,11 @@ impl Orchestrator {
             Command::PostponeLock(minutes) => return self.postpone_lock(None, *minutes),
 
             Command::SkipLock => return self.skip_lock(None),
+            Command::LockIn {
+                lead,
+                locked,
+                strict,
+            } => return self.lock_once(*lead, *locked, *strict),
             Command::EndLockedPeriod => return self.end_locked_period(),
             Command::Run
             | Command::Quit

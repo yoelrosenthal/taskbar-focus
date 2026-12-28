@@ -8,9 +8,24 @@ the working day by locking the PC.
 ### PC lock
 
 **PC lock**:
-The locking of the PC at a time set for that day of the week. Each day of the
-week has its own configuration.
+The locking of the PC by the app: an end-of-day lock or a one-off lock.
 _Avoid_: Scheduled lock, lock screen, auto-lock, shutdown, curfew
+
+**End-of-day lock**:
+A PC lock at a time set for that day of the week. Each day of the week has its
+own configuration.
+
+**One-off lock**:
+A PC lock set by hand for a number of minutes from now, with its own locked
+period, that happens once. Its cutoff is 5 minutes before its lock time, and
+until then it can be cancelled. At most one is set at a time.
+_Avoid_: Timed lock, lock timer, manual lock
+
+**Saved lock**:
+A named one-off lock kept as a button, so it can be set again with one press:
+how soon it locks, how long it stays locked, and whether it is strict. Up to
+four are kept in the configuration.
+_Avoid_: Lock preset, favourite, quick lock
 
 **Lock time**:
 The local time of day at which a PC lock is due.
