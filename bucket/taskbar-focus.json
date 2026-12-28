@@ -1,12 +1,12 @@
 {
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "A tiny focus/Pomodoro timer for the Windows tray that mutes notifications while you work.",
   "homepage": "https://github.com/yoelrosenthal/taskbar-focus",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/yoelrosenthal/taskbar-focus/releases/download/v0.11.0/taskbar-focus.exe#/taskbar-focus.exe",
-      "hash": "ae271b17bbf8afb94a2b9b55ab7ead9297f8b91ec1991c5f4a301a7cec5cbfa9"
+      "url": "https://github.com/yoelrosenthal/taskbar-focus/releases/download/v0.12.0/taskbar-focus.exe#/taskbar-focus.exe",
+      "hash": "b385ccab470761de305cf900ada1a3e025131f08889887b2a01eb2c835e7d5c5"
     }
   },
   "bin": "taskbar-focus.exe",
