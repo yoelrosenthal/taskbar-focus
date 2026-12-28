@@ -39,6 +39,7 @@ use crate::config::{
 };
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::format_when;
+use crate::ui::fluent::{self, Shape};
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
@@ -671,16 +672,35 @@ fn summary(choice: Choice, now: i64) -> (String, String) {
     (first, second)
 }
 
-unsafe fn fill_round(hdc: HDC, rc: RECT, fill: COLORREF, edge: COLORREF, radius: i32) {
-    let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, edge);
-    let old_brush = SelectObject(hdc, brush.into());
-    let old_pen = SelectObject(hdc, pen.into());
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
+/// A rounded rectangle on the panel's background, with smooth corners and a
+/// one-pixel edge when `edge` differs from `fill`. `round` is the width of
+/// the corner's curve, as for `RoundRect`.
+unsafe fn fill_round(hdc: HDC, rc: RECT, fill: COLORREF, edge: COLORREF, round: i32) {
+    fill_round_on(hdc, rc, c(BG), fill, edge, round);
+}
+
+/// [`fill_round`] on a `behind` other than the panel's background.
+unsafe fn fill_round_on(
+    hdc: HDC,
+    rc: RECT,
+    behind: COLORREF,
+    fill: COLORREF,
+    edge: COLORREF,
+    round: i32,
+) {
+    let shape = Shape::Rounded {
+        rect: rc,
+        radius: round / 2,
+        fill: hex(fill),
+        edge: (edge != fill).then(|| hex(edge)),
+    };
+    fluent::smooth(hdc, rc, hex(behind), &[shape]);
+}
+
+/// A colour as [`fluent`] takes it, `0xRRGGBB`.
+fn hex(colour: COLORREF) -> u32 {
+    let bgr = colour.0;
+    ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF)
 }
 
 unsafe fn text(
@@ -735,7 +755,7 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
     ] {
         if st.pressed == Some(target) && enabled {
             let inner = rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1);
-            fill_round(hdc, inner, c(RAISED), c(RAISED), 6);
+            fill_round_on(hdc, inner, c(SUNKEN), c(RAISED), c(RAISED), 6);
         }
         let ink = if enabled { c(INK) } else { c(FAINT) };
         text(hdc, glyph, rc, st.font_body, ink, CENTRED);
@@ -1095,19 +1115,26 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     } else {
         c(DIM)
     };
-    fill_round(hdc, sw, fill, edge, 22);
     let kx = if st.choice.strict {
         sw.right - 18
     } else {
         sw.left + 5
     };
-    fill_round(
-        hdc,
-        rect(kx, sw.top + 5, kx + 12, sw.top + 17),
-        knob,
-        knob,
-        12,
-    );
+    let shapes = [
+        Shape::Rounded {
+            rect: sw,
+            radius: (sw.bottom - sw.top) / 2,
+            fill: hex(fill),
+            edge: Some(hex(edge)),
+        },
+        Shape::Circle {
+            x: kx,
+            y: sw.top + 5,
+            diameter: 12,
+            fill: hex(knob),
+        },
+    ];
+    fluent::smooth(hdc, sw, hex(c(BG)), &shapes);
 
     let divider = CreateSolidBrush(rgb(0x3D, 0x39, 0x36));
     FillRect(
