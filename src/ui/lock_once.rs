@@ -35,7 +35,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    is_emoji_part, SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_EMOJI_MAX, SAVED_LOCK_NAME_MAX,
+    is_emoji_part, is_keycap_key, SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_EMOJI_MAX,
+    SAVED_LOCK_NAME_MAX,
 };
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::format_when;
@@ -134,6 +135,11 @@ impl Naming {
             Some(ch) if is_emoji_part(ch) => {
                 if !self.in_emoji {
                     self.emoji.clear();
+                    let keycap =
+                        matches!(ch, '\u{FE0F}' | '\u{20E3}') && self.text.ends_with(is_keycap_key);
+                    if keycap {
+                        self.emoji.extend(self.text.pop());
+                    }
                 }
                 if self.emoji.chars().count() < SAVED_LOCK_EMOJI_MAX {
                     self.emoji.push(ch);
@@ -192,6 +198,11 @@ struct State {
     /// Whether the panel holds the thread's caret, which it keeps, unseen, at
     /// the name being typed so that Windows' emoji panel opens beside it.
     caret: bool,
+    /// One of the panel's menus is open, per [`track_menu`].
+    in_menu: bool,
+    /// A lock came due while a menu was open, so the panel closes once it
+    /// has.
+    cancel_pending: bool,
     answer: *mut Option<Action>,
     saved_out: *mut Vec<SavedLock>,
     finished: *mut bool,
@@ -543,12 +554,22 @@ thread_local! {
 }
 
 /// Close the panel without setting a lock, as a lock that is due does.
+///
+/// While one of the panel's menus is open, the panel closes once the menu
+/// has, in [`track_menu`], since the menu's code still holds its state.
 pub fn cancel() {
     let open = OPEN.get();
-    if !open.is_invalid() {
-        unsafe {
-            let _ = DestroyWindow(open);
+    if open.is_invalid() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(open, GWLP_USERDATA) as *mut State;
+        if !ptr.is_null() && (*ptr).in_menu {
+            (*ptr).cancel_pending = true;
+            let _ = EndMenu();
+            return;
         }
+        let _ = DestroyWindow(open);
     }
 }
 
@@ -620,6 +641,8 @@ unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
             font_tile: make_font(14, FW_SEMIBOLD.0 as i32),
             font_picker: make_font(PICKER_EMOJI, FW_NORMAL.0 as i32),
             caret: false,
+            in_menu: false,
+            cancel_pending: false,
             answer: &mut out.action,
             saved_out: &mut out.saved,
             finished: &mut finished,
@@ -912,12 +935,13 @@ const PICKER_EMOJI: i32 = 22;
 
 /// The emoji picker under the emoji box: the short list as a grid of two
 /// rows, drawn large by [`draw_picker_item`], then "No emoji" and a reminder
-/// that Windows' emoji panel types any other.
-unsafe fn emoji_menu(hwnd: HWND, st: &mut State) {
+/// that Windows' emoji panel types any other. Returns whether the panel is
+/// still open, per [`track_menu`].
+unsafe fn emoji_menu(hwnd: HWND, st: &mut State) -> bool {
     const NONE: usize = 100;
     const PER_COLUMN: usize = 2;
     let Ok(menu) = CreatePopupMenu() else {
-        return;
+        return true;
     };
     for i in 0..EMOJI_CHOICES.len() {
         let flags = match i > 0 && i % PER_COLUMN == 0 {
@@ -939,19 +963,21 @@ unsafe fn emoji_menu(hwnd: HWND, st: &mut State) {
         y: slot.bottom + 4,
     };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0 as usize;
-    let _ = DestroyMenu(menu);
+    let Some(chosen) = track_menu(hwnd, st, menu, TPM_RETURNCMD, pt) else {
+        return false;
+    };
     let Some(naming) = st.naming.as_mut() else {
-        return;
+        return true;
     };
     match chosen {
         n if (1..=EMOJI_CHOICES.len()).contains(&n) => {
             naming.emoji = EMOJI_CHOICES[n - 1].to_string()
         }
         NONE => naming.emoji.clear(),
-        _ => return,
+        _ => return true,
     }
     naming.in_emoji = false;
+    true
 }
 
 /// Draw one square of the emoji picker, as Windows asks for each.
@@ -971,13 +997,13 @@ unsafe fn draw_picker_item(st: &State, item: &DRAWITEMSTRUCT) {
 }
 
 /// The menu of a saved lock's button: rename, update to what the panel shows,
-/// or delete it.
-unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
+/// or delete it. Returns whether the panel is still open, per [`track_menu`].
+unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) -> bool {
     const RENAME: usize = 1;
     const UPDATE: usize = 2;
     const DELETE: usize = 3;
     let Ok(menu) = CreatePopupMenu() else {
-        return;
+        return true;
     };
     let _ = AppendMenuW(menu, MF_STRING, RENAME, wide("Rename...").as_pcwstr());
     let _ = AppendMenuW(
@@ -990,17 +1016,10 @@ unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
     let _ = AppendMenuW(menu, MF_STRING, DELETE, wide("Delete").as_pcwstr());
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let chosen = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        pt.x,
-        pt.y,
-        None,
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-    match chosen.0 as usize {
+    let Some(chosen) = track_menu(hwnd, st, menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt) else {
+        return false;
+    };
+    match chosen {
         RENAME => {
             let lock = &st.saved[index];
             st.naming = Some(Naming::new(&lock.name, &lock.emoji, Some(index)))
@@ -1017,6 +1036,32 @@ unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
         _ => {}
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
+    true
+}
+
+/// Show `menu` at `pt` until a line is chosen or it is dismissed, then
+/// destroy it, returning the chosen line's id, 0 for none.
+///
+/// A menu runs its own message loop, in which a lock coming due may close the
+/// panel through [`cancel`]. That waits for the menu to close, and the panel
+/// then closes here: `None` means it has, and its state is gone, so the
+/// caller must return without touching `st`.
+unsafe fn track_menu(
+    hwnd: HWND,
+    st: &mut State,
+    menu: HMENU,
+    flags: TRACK_POPUP_MENU_FLAGS,
+    pt: POINT,
+) -> Option<usize> {
+    st.in_menu = true;
+    let chosen = TrackPopupMenu(menu, flags, pt.x, pt.y, None, hwnd, None).0 as usize;
+    st.in_menu = false;
+    let _ = DestroyMenu(menu);
+    if st.cancel_pending {
+        let _ = DestroyWindow(hwnd);
+        return None;
+    }
+    Some(chosen)
 }
 
 /// Keep the unseen caret at the name being typed, and give it up when no name
@@ -1220,7 +1265,11 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             return finish(hwnd, Some(Action::Saved(lock)));
         }
         Target::Add => st.naming = Some(Naming::new("", "", None)),
-        Target::Emoji => emoji_menu(hwnd, st),
+        Target::Emoji => {
+            if !emoji_menu(hwnd, st) {
+                return;
+            }
+        }
         Target::NameSave => st.commit_name(),
         Target::NameCancel => st.naming = None,
     }
@@ -1282,8 +1331,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_RBUTTONUP => {
             let (x, y) = point(lparam);
             if let Some(Target::Tile(index)) = target_at(st, x, y) {
-                tile_menu(hwnd, st, index, x, y);
-                relayout(hwnd, st);
+                if tile_menu(hwnd, st, index, x, y) {
+                    relayout(hwnd, st);
+                }
             }
             LRESULT(0)
         }

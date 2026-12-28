@@ -407,10 +407,11 @@ impl Orchestrator {
         (moment().tick - at < FLASH_FOR).then_some(flash)
     }
 
-    /// The last attempt to save the lock state failed, so a change to it would
-    /// be forgotten if the app restarted.
+    /// The last attempt to save the lock state failed, or the saved state
+    /// could not be read and so is never replaced, so a change to it would be
+    /// forgotten if the app restarted.
     pub fn lock_unsaved(&self) -> bool {
-        self.lock.save_failed.is_some()
+        self.lock.save_failed.is_some() || self.lock.read_only
     }
 
     /// A strict lock's cutoff has passed and its locked period has not ended,

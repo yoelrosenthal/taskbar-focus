@@ -319,6 +319,13 @@ impl Occurrence {
         r.locked = r.locked.clamp(0, 120 * MINUTE);
         r.return_window = r.return_window.clamp(0, 240 * MINUTE);
         r.relock_delay = r.relock_delay.clamp(5_000, 300_000);
+        if self.one_off.is_some() {
+            r.cutoff = ONE_OFF_CUTOFF;
+            r.warn_before_cutoff = 0;
+            r.warn_before_lock = ONE_OFF_CUTOFF;
+            r.locked = r.locked.max(MINUTE);
+            r.relock_delay = r.relock_delay.min(ONE_OFF_RELOCK_DELAY);
+        }
         self.postponed = self.postponed.clamp(0, 10 * 240 * MINUTE);
         self.postponements = self.postponements.clamp(0, 10);
         let cap = |c: &mut Countdown, most: i64| c.remaining = c.remaining.min(most);

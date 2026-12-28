@@ -107,15 +107,15 @@ Windows**.
 ### Lock once
 
 To lock the PC once, choose **Lock in...** in the tray menu. Pick how soon it
-locks and how long it stays locked, from 1 minute up, and whether it is
-**Strict**. The panel shows when the PC locks and when it unlocks before you
+locks, from 1 minute to 12 hours, how long it stays locked, from 1 minute to 2
+hours, and whether it is **Strict**. The panel shows when the PC locks and when it unlocks before you
 set it.
 
 The timer window counts down to the lock and shows how long it lasts. You can
 cancel or postpone the lock until 5 minutes before it, from the tray menu or
 the card over the timer window. Five minutes before, a warning opens, and in
-the last minute the timer window counts the seconds. A lock set less than 5
-minutes ahead can't be cancelled.
+the last minute the timer window counts the seconds. A lock set 5 minutes
+or less ahead can't be cancelled.
 
 A one-off lock doesn't change your end-of-day locks. Setting a new one replaces
 the one already set, until 5 minutes before it.

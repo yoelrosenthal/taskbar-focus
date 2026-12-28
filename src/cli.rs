@@ -144,10 +144,10 @@ impl Command {
                         let mut parts = rest.split(':');
                         let lead = parts.next()?.parse().ok()?;
                         let locked = parts.next()?.parse().ok()?;
-                        let strict = match parts.next() {
-                            None => false,
-                            Some("strict") => true,
-                            Some(_) => return None,
+                        let strict = match (parts.next(), parts.next()) {
+                            (None, None) => false,
+                            (Some("strict"), None) => true,
+                            _ => return None,
                         };
                         Command::LockIn {
                             lead,
@@ -394,17 +394,22 @@ where
             })
     };
     let lead = minutes(it.next(), "--lock-in")?;
-    let mut locked = DEFAULT_LOCKED_MINUTES;
+    let mut locked = None;
     let mut strict = false;
     while let Some(flag) = it.next_if(|a| matches!(a.as_ref(), "--for" | "--strict")) {
         match flag.as_ref() {
             "--strict" => strict = true,
-            _ => locked = minutes(it.next(), "--for")?,
+            _ if locked.is_some() => {
+                return Err(ParseError(format!(
+                    "--for may only be given once\n  {example}"
+                )))
+            }
+            _ => locked = Some(minutes(it.next(), "--for")?),
         }
     }
     Ok(Command::LockIn {
         lead,
-        locked,
+        locked: locked.unwrap_or(DEFAULT_LOCKED_MINUTES),
         strict,
     })
 }

@@ -407,8 +407,9 @@ fn a_one_off_lock_inside_its_cutoff_is_fixed_and_keeps_its_own_length() {
     let mut pc = Pc::new(&settings(false));
     assert_eq!(pc.engine.lock_once(1, 1, false, pc.now, &Utc), Ok(()));
     assert!(!pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
-    assert!(
-        pc.engine.lock_once(30, 15, false, pc.now, &Utc).is_err(),
+    assert_eq!(
+        pc.engine.lock_once(30, 15, false, pc.now, &Utc),
+        Err(OneOffRefusal::AlreadySet),
         "a fixed one-off lock is not replaced"
     );
     assert_eq!(pc.card(), None, "no warning for a lock just set");
@@ -472,5 +473,11 @@ fn many_one_off_locks_do_not_push_out_a_skipped_end_of_day_lock() {
         pc.tick();
     }
     assert!(pc.engine.saved().occurrences.len() <= 5);
+    assert!(pc
+        .engine
+        .saved()
+        .occurrences
+        .iter()
+        .any(|o| o.day == MONDAY && o.one_off.is_none() && o.skipped));
     assert!(pc.run_to(at(MONDAY, 18, 30)).is_empty());
 }

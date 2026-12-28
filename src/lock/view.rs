@@ -145,13 +145,17 @@ impl Engine {
             .filter_map(|o| {
                 o.period
                     .as_ref()
-                    .map(|p| (p.left.remaining, o.rules.locked))
+                    .map(|p| (p.left.remaining, o.rules.locked.max(MINUTE)))
             })
             .max_by_key(|(left, _)| *left)
         {
             return Current::Period { left, length };
         }
-        if let Some(o) = all.iter().find(|o| o.warning_of_late_return()) {
+        if let Some(o) = all
+            .iter()
+            .filter(|o| o.warning_of_late_return())
+            .min_by_key(|o| o.lock_instant(zone))
+        {
             return Current::Late(o);
         }
         if let Some(o) = all
@@ -297,7 +301,8 @@ impl Engine {
             .saved
             .occurrences
             .iter()
-            .find(|o| o.warning_of_late_return())?;
+            .filter(|o| o.warning_of_late_return())
+            .min_by_key(|o| o.lock_instant(zone))?;
         let left = match o.late_short {
             Some(short) => short.remaining,
             None => o.late?.remaining,
@@ -316,10 +321,15 @@ impl Engine {
     }
 
     fn upcoming_card(&self, now: Moment, zone: &dyn Zone) -> Option<Card> {
-        let o = self.saved.occurrences.iter().find(|o| {
-            let left = o.remaining(now, zone);
-            o.pending() && !o.lock_dismissed && left > 0 && left <= o.rules.warn_before_lock
-        })?;
+        let o = self
+            .saved
+            .occurrences
+            .iter()
+            .filter(|o| {
+                let left = o.remaining(now, zone);
+                o.pending() && !o.lock_dismissed && left > 0 && left <= o.rules.warn_before_lock
+            })
+            .min_by_key(|o| o.remaining(now, zone))?;
         Some(Card {
             kind: CardKind::Upcoming,
             key: o.key(),

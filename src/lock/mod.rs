@@ -584,7 +584,8 @@ impl Engine {
             o.pending()
                 && o.fixed.is_none()
                 && cutoff > now.wall
-                && (o.day <= today
+                && (o.one_off.is_some()
+                    || o.day <= today
                     || zone.day_of(cutoff) == today
                     || cutoff - now.wall <= o.rules.warn_before_cutoff)
         })

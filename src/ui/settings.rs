@@ -3046,7 +3046,7 @@ unsafe fn read_saved_locks(pane: HWND) -> Result<Vec<SavedLock>, String> {
             emoji: crate::config::clean_emoji(&text_of(pane, ID_SAVED_EMOJI + slot)).ok_or_else(
                 || {
                     format!(
-                        "The emoji of \"{name}\" can only hold an emoji. Press Win + . to pick one."
+                        "The emoji of \"{name}\" can only hold one emoji. Press Win + . to pick one."
                     )
                 },
             )?,

@@ -18,7 +18,7 @@ own configuration.
 **One-off lock**:
 A PC lock set by hand for a number of minutes from now, with its own locked
 period, that happens once. Its cutoff is 5 minutes before its lock time, and
-skipping it cancels it. At most one is set at a time.
+until then it can be cancelled. At most one is set at a time.
 _Avoid_: Timed lock, lock timer, manual lock
 
 **Saved lock**:
