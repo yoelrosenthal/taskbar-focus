@@ -6,14 +6,15 @@
 //! times its size onto the colour it will sit on, then scaled down with
 //! averaging. Text is drawn afterwards at normal size, so it keeps ClearType.
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetDC,
-    GetStockObject, GetTextFaceW, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HALFTONE, HBITMAP, HDC, HFONT, LOGFONTW, NULL_PEN, SRCCOPY, TRANSPARENT,
+    GetStockObject, GetTextExtentPoint32W, GetTextFaceW, ReleaseDC, RoundRect, SelectObject,
+    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC, HFONT, LOGFONTW, NULL_PEN, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
@@ -433,11 +434,7 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
         .all(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
     {
         true => icon_font(&base),
-        false => {
-            let mut lf = base;
-            set_face(&mut lf, "Segoe UI Emoji");
-            CreateFontIndirectW(&lf)
-        }
+        false => emoji_font(dc, &base, glyph, big),
     };
     let old_font = SelectObject(dc, font.into());
     SetBkMode(dc, TRANSPARENT);
@@ -471,6 +468,27 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
     let _ = DeleteDC(dc);
     let _ = DeleteObject(large.into());
     bitmap.0 as isize
+}
+
+/// Segoe UI Emoji at the largest size at which `glyph` fits a square of
+/// `side` pixels. Its emoji are wider and taller than the size asked for, so
+/// at that size they would be cut off.
+unsafe fn emoji_font(dc: HDC, base: &LOGFONTW, glyph: &str, side: i32) -> HFONT {
+    let mut lf = *base;
+    set_face(&mut lf, "Segoe UI Emoji");
+    let font = CreateFontIndirectW(&lf);
+    let text: Vec<u16> = glyph.encode_utf16().collect();
+    let old = SelectObject(dc, font.into());
+    let mut size = SIZE::default();
+    let measured = GetTextExtentPoint32W(dc, &text, &mut size).as_bool();
+    SelectObject(dc, old);
+    let largest = size.cx.max(size.cy);
+    if !measured || largest <= side {
+        return font;
+    }
+    let _ = DeleteObject(font.into());
+    lf.lfHeight = base.lfHeight * side / largest;
+    CreateFontIndirectW(&lf)
 }
 
 /// The brightest channel of a pixel drawn white on black.

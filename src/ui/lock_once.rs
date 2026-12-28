@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
     VK_UP,
@@ -185,6 +186,10 @@ struct State {
     font_body: HFONT,
     font_small: HFONT,
     font_tile: HFONT,
+    font_picker: HFONT,
+    /// Whether the panel holds the thread's caret, which it keeps, unseen, at
+    /// the name being typed so that Windows' emoji panel opens beside it.
+    caret: bool,
     answer: *mut Option<Action>,
     saved_out: *mut Vec<SavedLock>,
     finished: *mut bool,
@@ -553,6 +558,8 @@ unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
             font_body: make_font(15, FW_NORMAL.0 as i32),
             font_small: make_font(13, FW_NORMAL.0 as i32),
             font_tile: make_font(14, FW_SEMIBOLD.0 as i32),
+            font_picker: make_font(PICKER_EMOJI, FW_NORMAL.0 as i32),
+            caret: false,
             answer: &mut out.action,
             saved_out: &mut out.saved,
             finished: &mut finished,
@@ -630,6 +637,16 @@ unsafe fn text(
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     DrawTextW(hdc, &mut wide, &mut rc, flags | DT_NOPREFIX);
     SelectObject(hdc, old);
+}
+
+/// How wide `s` is when drawn in `font`.
+unsafe fn text_width(hdc: HDC, s: &str, font: HFONT) -> i32 {
+    let old = SelectObject(hdc, font.into());
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+    SelectObject(hdc, old);
+    size.cx
 }
 
 const ONE_LINE: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0);
@@ -769,6 +786,12 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
         return;
     }
     let count = tile_count(st.saved.len());
+    let first = tile_rect(0, count);
+    let room = first.right - first.left - 14;
+    let emoji_first = st.saved.iter().all(|l| {
+        let fits = |s: &str| text_width(hdc, s, st.font_tile) <= room;
+        l.emoji.is_empty() || !fits(&l.name) || fits(&format!("{} {}", l.emoji, l.name))
+    });
     for i in 0..count {
         let rc = tile_rect(i, count);
         match st.saved.get(i) {
@@ -779,19 +802,20 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 };
                 fill_round(hdc, rc, fill, fill, 10);
                 let name = rect(rc.left + 8, rc.top + 6, rc.right - 6, rc.top + 26);
-                let label = match lock.emoji.is_empty() {
-                    true => lock.name.clone(),
-                    false => format!("{} {}", lock.emoji, lock.name),
+                let (label, aside) = match (lock.emoji.is_empty(), emoji_first) {
+                    (true, _) => (lock.name.clone(), String::new()),
+                    (false, true) => (format!("{} {}", lock.emoji, lock.name), String::new()),
+                    (false, false) => (lock.name.clone(), format!("{}  ", lock.emoji)),
                 };
                 text(hdc, &label, name, st.font_tile, c(INK), clipped);
                 let lengths = match count < MAX_SAVED_LOCKS {
                     true => format!(
-                        "in {} \u{b7} {}",
+                        "{aside}in {} \u{b7} {}",
                         short_minutes(lock.lead_minutes),
                         short_minutes(lock.locked_minutes)
                     ),
                     false => format!(
-                        "{} \u{b7} {}",
+                        "{aside}{} \u{b7} {}",
                         short_minutes(lock.lead_minutes),
                         short_minutes(lock.locked_minutes)
                     ),
@@ -839,28 +863,32 @@ const EMOJI_CHOICES: [&str; 10] = [
     "\u{1F319}",
 ];
 
-/// The emoji picker under the emoji box: the short list in columns of three,
-/// "No emoji", and a reminder that Windows' emoji panel types any other.
+/// Side of a square in the emoji picker, and the size its emoji are drawn at.
+const PICKER_CELL: u32 = 40;
+const PICKER_EMOJI: i32 = 22;
+
+/// The emoji picker under the emoji box: the short list as a grid of two
+/// rows, drawn large by [`draw_picker_item`], then "No emoji" and a reminder
+/// that Windows' emoji panel types any other.
 unsafe fn emoji_menu(hwnd: HWND, st: &mut State) {
     const NONE: usize = 100;
-    const PER_COLUMN: usize = 3;
+    const PER_COLUMN: usize = 2;
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let items = EMOJI_CHOICES
-        .iter()
-        .map(|e| (*e, MF_STRING))
-        .chain([("No emoji", MF_STRING), ("Any other: Win + .", MF_GRAYED)]);
-    for (i, (label, flags)) in items.enumerate() {
+    for i in 0..EMOJI_CHOICES.len() {
         let flags = match i > 0 && i % PER_COLUMN == 0 {
-            true => flags | MF_MENUBARBREAK,
-            false => flags,
+            true => MF_OWNERDRAW | MF_MENUBARBREAK,
+            false => MF_OWNERDRAW,
         };
-        let id = match i < EMOJI_CHOICES.len() {
-            true => i + 1,
-            false => NONE + i,
-        };
-        let _ = AppendMenuW(menu, flags, id, wide(label).as_pcwstr());
+        let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(i as *const u16));
+    }
+    let words = [
+        ("No emoji", MF_STRING | MF_MENUBARBREAK),
+        ("Any other: Win + .", MF_GRAYED),
+    ];
+    for (i, (label, flags)) in words.into_iter().enumerate() {
+        let _ = AppendMenuW(menu, flags, NONE + i, wide(label).as_pcwstr());
     }
     let slot = emoji_rect();
     let mut pt = POINT {
@@ -877,10 +905,26 @@ unsafe fn emoji_menu(hwnd: HWND, st: &mut State) {
         n if (1..=EMOJI_CHOICES.len()).contains(&n) => {
             naming.emoji = EMOJI_CHOICES[n - 1].to_string()
         }
-        n if n == NONE + EMOJI_CHOICES.len() => naming.emoji.clear(),
+        NONE => naming.emoji.clear(),
         _ => return,
     }
     naming.in_emoji = false;
+}
+
+/// Draw one square of the emoji picker, as Windows asks for each.
+unsafe fn draw_picker_item(st: &State, item: &DRAWITEMSTRUCT) {
+    let Some(emoji) = EMOJI_CHOICES.get(item.itemData) else {
+        return;
+    };
+    let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let (back, ink) = match selected {
+        true => (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT),
+        false => (COLOR_MENU, COLOR_MENUTEXT),
+    };
+    FillRect(item.hDC, &item.rcItem, GetSysColorBrush(back));
+    SetBkMode(item.hDC, TRANSPARENT);
+    let ink = COLORREF(GetSysColor(ink));
+    text(item.hDC, emoji, item.rcItem, st.font_picker, ink, CENTRED);
 }
 
 /// The menu of a saved lock's button: rename, update to what the panel shows,
@@ -930,6 +974,25 @@ unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
         _ => {}
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// Keep the unseen caret at the name being typed, and give it up when no name
+/// is.
+unsafe fn sync_caret(hwnd: HWND, st: &mut State) {
+    match st.naming.is_some() {
+        true => {
+            if !st.caret {
+                st.caret = CreateCaret(hwnd, None, 1, 20).is_ok();
+            }
+            let field = name_box_rect();
+            let _ = SetCaretPos(field.left + 10, field.top + 6);
+        }
+        false if st.caret => {
+            let _ = DestroyCaret();
+            st.caret = false;
+        }
+        false => {}
+    }
 }
 
 unsafe fn paint(hwnd: HWND, st: &State) {
@@ -1123,7 +1186,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_PAINT => {
             paint(hwnd, st);
+            sync_caret(hwnd, st);
             LRESULT(0)
+        }
+        WM_MEASUREITEM => {
+            let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            if item.CtlType != ODT_MENU {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            item.itemWidth = PICKER_CELL;
+            item.itemHeight = PICKER_CELL;
+            LRESULT(1)
+        }
+        WM_DRAWITEM => {
+            let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if item.CtlType != ODT_MENU {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            draw_picker_item(st, item);
+            LRESULT(1)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
@@ -1229,8 +1310,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.font_body,
                 st.font_small,
                 st.font_tile,
+                st.font_picker,
             ] {
                 let _ = DeleteObject(font.into());
+            }
+            if st.caret {
+                let _ = DestroyCaret();
             }
             LRESULT(0)
         }
