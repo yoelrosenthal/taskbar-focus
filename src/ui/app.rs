@@ -1232,9 +1232,10 @@ impl App {
                 ),
                 None => format!("Locks in {} min ({})", minutes(lock - now), when(lock)),
             },
-            Status::Next { lock, what } => {
-                format!("{}Next lock: {}", name_first(&what), when(lock))
-            }
+            Status::Next { lock, what } => match &what {
+                Kind::Daily { name, .. } => format!("Next: {}, {}", plain(name), when(lock)),
+                _ => format!("Next lock: {}", when(lock)),
+            },
             Status::Skipped { next: Some(lock) } => {
                 format!("Lock skipped. Next lock: {}", when(lock))
             }

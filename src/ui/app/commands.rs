@@ -382,10 +382,10 @@ impl App {
                 if strict { ", strict" } else { "" }
             ),
             Status::Next { lock, what } => {
-                format!("next at {}{}", when(lock), name_suffix(&what))
+                format!("next: {}{}", when(lock), name_suffix(&what))
             }
             Status::Skipped { next: Some(next) } => {
-                format!("skipped today, next at {}", when(next))
+                format!("skipped today, next: {}", when(next))
             }
             Status::Skipped { next: None } => "skipped today".into(),
             Status::Late { .. } => "the lock time has passed, locking soon".into(),

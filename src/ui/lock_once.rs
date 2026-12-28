@@ -768,7 +768,7 @@ fn summary(choice: Choice, now: i64) -> (String, String) {
 }
 
 /// The two lines under a daily lock's choices: when it locks and unlocks, and
-/// until when each day it can be skipped, or why it can't be kept.
+/// until when on the day it can be skipped, or why it can't be kept.
 fn daily_summary(st: &State) -> (String, String) {
     let d = &st.daily;
     let until = ClockTime(((d.time.0 as i64 + d.locked_minutes) % (24 * 60)) as u16);
@@ -786,10 +786,10 @@ fn daily_summary(st: &State) -> (String, String) {
             format!("The schedule is full: {MAX_DAILY_LOCKS} daily locks at most.")
         }
         _ if d.strict => format!(
-            "Can be skipped until {} each day. Strict: can't exit.",
+            "Can be skipped until {} on the day. Strict: can't exit.",
             format_time(cutoff)
         ),
-        _ => format!("Can be skipped until {} each day.", format_time(cutoff)),
+        _ => format!("Can be skipped until {} on the day.", format_time(cutoff)),
     };
     (first, second)
 }
@@ -1150,7 +1150,7 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     text(
         hdc,
         title,
-        rect(PAD, 40, W - PAD, 70),
+        rect(PAD, 36, W - PAD, 74),
         st.font_title,
         c(INK),
         ONE_LINE,
