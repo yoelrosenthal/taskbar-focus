@@ -10,6 +10,36 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.10.0] - 2026-12-28
+
+### Added
+
+- saved locks can carry an emoji
+- saved lock buttons
+- lock the PC once, on demand
+
+### Fixed
+
+- act on review of the one-off lock pull request
+- smooth the corners of the other dark cards' buttons
+- smooth corners and switch in the one-off lock panel
+- saving a lock name with Enter resizes the panel too
+- saved-lock buttons go in two rows from three, and Settings fits "min"
+- saved-lock emoji fit the tray icon, the buttons and the picker
+- saved locks read lengths the same way everywhere, and rows end flush
+- tray menu crash with saved locks, and saved-lock layout found on the laptop
+- saved locks keep changes made elsewhere, and no digit shortcuts
+- reword the Strict text in the one-off lock panel
+- one-off lock panel and chip details found on the laptop
+
+### Changed
+
+- chore: mention the end-of-day PC lock in the crate description
+- chore: swap the tray keyword for do-not-disturb
+- chore: list the crate in more crates.io categories
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.9.1...v0.10.0
+
 ## [0.9.1] - 2026-12-15
 
 ### Fixed
