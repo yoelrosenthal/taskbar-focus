@@ -209,6 +209,8 @@ enum Target {
     Set,
     /// The icon box beside a daily lock's name.
     Icon,
+    /// The edge of a daily lock's name box, around the text box itself.
+    Name,
     /// The icon in the picker with this place among those found.
     Cell(usize),
     /// "Remove icon" in the picker.
@@ -601,6 +603,9 @@ fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
         if hit(icon_rect(), x, y) {
             return Some(Target::Icon);
         }
+        if hit(name_box_rect(), x, y) {
+            return Some(Target::Name);
+        }
         if let Some(day) = (0..7).find(|&d| hit(day_rect(d), x, y)) {
             return Some(Target::Day(day));
         }
@@ -723,7 +728,8 @@ pub fn ask(owner: HWND, start: Choice, opening: Opening, daily_count: usize) -> 
     out
 }
 
-/// Show the panel and wait for it to close, leaving its answer in `out`.
+/// Show the panel and wait for it to close, leaving its answer in `out`. The
+/// window never outlives this call, since its state points into it.
 unsafe fn run(
     owner: HWND,
     start: Choice,
@@ -805,7 +811,9 @@ unsafe fn run(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as isize);
         SetTimer(Some(hwnd), TIMER_REFRESH, REFRESH_MS, None);
         let _ = SetForegroundWindow(hwnd);
-        sync_boxes(hwnd, &*st);
+        if !finished {
+            sync_boxes(hwnd, &*st);
+        }
         OPEN.set(hwnd);
         let mut msg = MSG::default();
         loop {
@@ -817,18 +825,18 @@ unsafe fn run(
                 -1 => break,
                 _ => {}
             }
-            if !finished {
-                redirect_key(&*st, hwnd, &mut msg);
-            }
+            redirect_key(hwnd, name_box, search_box, &mut msg);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if finished || !IsWindow(Some(hwnd)).as_bool() {
                 break;
             }
             if (*st).cancel_pending {
-                let _ = DestroyWindow(hwnd);
                 break;
             }
+        }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
         }
         OPEN.set(HWND::default());
         Some(())
@@ -1226,7 +1234,7 @@ fn pick_icon(st: &mut State, index: usize) {
 
 /// Send the keys that work the panel or the icon grid to the panel, rather
 /// than to the text box being typed in.
-fn redirect_key(st: &State, hwnd: HWND, msg: &mut MSG) {
+fn redirect_key(hwnd: HWND, name_box: HWND, search_box: HWND, msg: &mut MSG) {
     if msg.message != WM_KEYDOWN {
         return;
     }
@@ -1234,8 +1242,8 @@ fn redirect_key(st: &State, hwnd: HWND, msg: &mut MSG) {
     let panel = matches!(key, VK_TAB | VK_RETURN | VK_ESCAPE);
     let grid = matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
     let ours = match msg.hwnd {
-        h if h == st.name_box => panel,
-        h if h == st.search_box => panel || grid,
+        h if h == name_box => panel,
+        h if h == search_box => panel || grid,
         _ => false,
     };
     if ours {
@@ -1511,6 +1519,7 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             st.switch_day();
         }
         Target::Icon => open_picker(st),
+        Target::Name => st.focus = Field::Name,
         Target::Cell(i) => pick_icon(st, i),
         Target::RemoveIcon => {
             st.daily.icon.clear();

@@ -32,8 +32,9 @@ const fn icon(
     }
 }
 
-/// Every icon on offer, in the order the picker shows them. All are in both
-/// Segoe Fluent Icons and Segoe MDL2 Assets.
+/// Every icon on offer, in the order the picker shows them. Each shows
+/// the same thing in Segoe Fluent Icons and in Segoe MDL2 Assets, which Windows
+/// 10 has; some characters do not.
 #[rustfmt::skip]
 pub const ALL: &[Icon] = &[
     icon("coffee", "\u{EC32}", "cafe tea break drink breakfast cup rest", "☕🍵"),
@@ -41,9 +42,8 @@ pub const ALL: &[Icon] = &[
     icon("groceries", "\u{EC09}", "supermarket shopping bread bag food", "🥖🥐"),
     icon("water", "\u{EB42}", "drink drop hydrate", "💧🥤🚰"),
     icon("walk", "\u{E805}", "run exercise stroll steps move hike", "🚶🏃🥾"),
-    icon("stretch", "\u{E776}", "body yoga exercise move stand", "🤸🧍"),
     icon("sleep mask", "\u{EC94}", "nap rest eyes night", "😪"),
-    icon("health", "\u{E95E}", "gym workout heartbeat doctor exercise medicine", "🏋💪💊🩺"),
+    icon("health", "\u{E95E}", "gym workout heartbeat doctor exercise medicine stretch body yoga move stand", "🏋💪💊🩺🤸🧍"),
     icon("temperature", "\u{E9CA}", "thermometer fever sick weather hot cold", "🌡🤒"),
     icon("eyes", "\u{E890}", "rest look view screen", "👀👁"),
     icon("calm", "\u{E8BE}", "leaf meditate relax nature breathe garden", "🧘🍃🌱🌳"),
@@ -56,8 +56,7 @@ pub const ALL: &[Icon] = &[
     icon("home", "\u{E80F}", "house leave", "🏠🏡"),
     icon("neighbourhood", "\u{E913}", "neighborhood street outside park tree house", "🏘"),
     icon("family", "\u{EBDA}", "kids children people", "👪👨👩👶"),
-    icon("people", "\u{E716}", "friends team meeting group", "👥🤝"),
-    icon("community", "\u{F1AD}", "volunteer charity friends love", "🫂"),
+    icon("people", "\u{E716}", "friends team meeting group community volunteer charity love", "👥🤝🫂"),
     icon("person", "\u{E77B}", "me self user", "👤🙋"),
     icon("speak", "\u{EFA9}", "talk voice presentation call", "🗣"),
     icon("smile", "\u{E76E}", "happy face fun", "😀🙂😊"),
@@ -113,8 +112,7 @@ pub const ALL: &[Icon] = &[
     icon("sound", "\u{E767}", "volume loud noise", "🔊"),
     icon("microphone", "\u{E720}", "sing record voice", "🎤🎙"),
     icon("tv", "\u{E7F4}", "television watch show screen", "📺"),
-    icon("movie", "\u{E8B2}", "film cinema watch", "🎬🎥"),
-    icon("theatre", "\u{F131}", "theater audience show concert cinema", "🎭🎟"),
+    icon("movie", "\u{E8B2}", "film cinema watch theatre theater audience show concert", "🎬🎥🎭🎟"),
     icon("camera", "\u{E722}", "photo picture", "📷📸"),
     icon("phone", "\u{E717}", "call ring", "📞📱☎"),
     icon("support", "\u{E95B}", "headset help call customer", ""),
@@ -151,14 +149,12 @@ pub const ALL: &[Icon] = &[
     icon("label", "\u{E8EC}", "tag price sale", "🏷"),
     icon("parcel", "\u{F158}", "package box delivery post", "📦"),
     icon("calculator", "\u{E8EF}", "maths accounts budget", "🧮"),
-    icon("cleaning", "\u{EA99}", "broom chores tidy sweep", "🧹🧽"),
-    icon("laundry", "\u{EC80}", "washing machine clothes dryer", "🧺👕"),
+    icon("cleaning", "\u{EA99}", "broom chores tidy sweep laundry washing machine clothes dryer", "🧹🧽🧺👕"),
     icon("rubbish", "\u{E74D}", "trash bin garbage waste", "🗑"),
     icon("repair", "\u{E90F}", "wrench fix tool maintenance", "🔧🔨"),
     icon("tools", "\u{EC7A}", "screwdriver wrench diy build", "🛠🪛"),
     icon("building work", "\u{E822}", "construction dig renovate", "🚧👷"),
-    icon("haircut", "\u{E8C6}", "scissors cut craft", "✂💇"),
-    icon("hairdryer", "\u{EC5A}", "hair dry beauty groom", ""),
+    icon("haircut", "\u{E8C6}", "scissors cut craft hairdryer hair dry beauty groom", "✂💇"),
     icon("key", "\u{E8D7}", "door house", "🔑"),
     icon("lock", "\u{E72E}", "secure private stop", "🔒🔐"),
     icon("shield", "\u{EA18}", "protect safe security", "🛡"),
