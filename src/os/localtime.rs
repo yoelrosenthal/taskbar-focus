@@ -118,6 +118,20 @@ pub fn format_bare(wall: i64) -> String {
     }
 }
 
+/// A time of day in the Windows short format without the AM or PM marker,
+/// for a choice whose half of the day is plain from those around it.
+pub fn format_time_bare(time: ClockTime) -> String {
+    let text = format_time(time);
+    match day_halves() {
+        Some(halves) => halves
+            .iter()
+            .fold(text, |t, half| t.replace(half.as_str(), ""))
+            .trim()
+            .to_string(),
+        None => text,
+    }
+}
+
 /// The time at an instant, with the weekday unless it is today.
 pub fn format_when(wall: i64, now: i64) -> String {
     let wall = nearest_minute(wall);

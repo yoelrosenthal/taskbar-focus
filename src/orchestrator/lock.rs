@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::lock::settings::postpone_lengths;
 use crate::lock::store::Loaded;
 use crate::lock::{
-    Card, Effect, Engine, Glance, Key, LockState, OneOffRefusal, Saved, Session, Status,
+    Card, Effect, Engine, Glance, Key, Line, LockState, OneOffRefusal, Saved, Session, Status,
     ONE_OFF_LEAD, ONE_OFF_LOCKED,
 };
 use crate::os::localtime::{format_when, Local};
@@ -312,7 +312,7 @@ impl Orchestrator {
     }
 
     pub fn skip_late_lock(&mut self) -> Vec<UiEvent> {
-        if !self.lock.engine.skip_late() {
+        if !self.lock.engine.skip_late(&Local) {
             return vec![refusal(
                 "Lock not skipped",
                 "The lock can no longer be skipped.",
@@ -383,6 +383,11 @@ impl Orchestrator {
 
     pub fn lock_status(&self) -> Status {
         self.lock.engine.status(moment(), &Local)
+    }
+
+    /// Today's locks, as the hover card lists them.
+    pub fn lock_today(&self) -> Vec<Line> {
+        self.lock.engine.today(moment(), &Local)
     }
 
     pub fn lock_glance(&self) -> Option<Glance> {

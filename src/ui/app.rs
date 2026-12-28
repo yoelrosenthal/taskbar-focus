@@ -12,7 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::cli::Command;
 use crate::config::Config;
-use crate::lock::{Action, Card, Glance, Key, Status};
+use crate::lock::settings::MAX_DAILY_LOCKS;
+use crate::lock::{Action, Card, Glance, Key, Kind, Status};
 use crate::orchestrator::{Orchestrator, UiEvent};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::localtime::format_when;
@@ -76,8 +77,12 @@ const ID_LOCK_SKIP: usize = 1011;
 const ID_LOCK_SKIP_LATE: usize = 1012;
 const ID_LOCK_END: usize = 1013;
 const ID_LOCK_ONCE: usize = 1015;
-/// Setting a saved lock from the tray menu: this plus its index.
-const ID_SAVED_LOCK: usize = 1050;
+/// "+ Add daily lock" in Settings.
+pub const ID_DAILY_ADD: usize = 1060;
+/// "Edit" on the row of a daily lock in Settings, plus its index.
+pub const ID_DAILY_EDIT: usize = 1061;
+/// The delete button on the row of a daily lock in Settings, plus its index.
+pub const ID_DAILY_DELETE: usize = 1070;
 /// The menu's first line, which names the app and its state. It is not
 /// disabled, because Windows would then grey out the app icon beside it, and
 /// choosing it does nothing.
@@ -183,6 +188,8 @@ struct Hover {
     /// The lock time the Postpone button moves, in Unix ms.
     lock: i64,
     longest_postponement: i64,
+    /// The lines of today's locks, in the order shown.
+    today: Vec<crate::lock::Line>,
 }
 
 /// A button on the hover card.
@@ -722,6 +729,7 @@ impl App {
             key: None,
             lock: 0,
             longest_postponement: 0,
+            today: Vec::new(),
         };
         let mut buttons = Vec::new();
         let mut split = None;
@@ -733,7 +741,7 @@ impl App {
                 left,
                 today,
                 postpone_minutes,
-                one_off_for,
+                what,
                 ..
             } => {
                 hover.key = Some(key);
@@ -746,10 +754,10 @@ impl App {
                     buttons.push(format!("Postpone {postpone_minutes} min"));
                     hover.actions.push(HoverAction::Postpone);
                 }
-                buttons.push(match (one_off_for, today) {
-                    (Some(_), _) => "Cancel lock".into(),
-                    (None, true) => "Skip today".into(),
-                    (None, false) => format!("Skip the {} lock", when(lock)),
+                buttons.push(match (&what, today) {
+                    (Kind::OneOff { .. }, _) => "Cancel lock".into(),
+                    (_, true) => "Skip today".into(),
+                    (_, false) => format!("Skip the {} lock", when(lock)),
                 });
                 hover.actions.push(HoverAction::Skip);
                 let cutoff_soon = matches!(glance, Some(Glance::Cutoff { .. }));
@@ -757,16 +765,20 @@ impl App {
                     true => format!("cutoff in {}", span(cutoff - now)),
                     false => format!("cutoff {}", when(cutoff)),
                 };
-                let detail = match one_off_for {
-                    Some(locked) => vec![
+                let detail = match &what {
+                    Kind::OneOff { locked } => vec![
                         format!(
                             "One-off lock in {}, locked for {}",
                             span(lock - now),
-                            span(locked)
+                            span(*locked)
                         ),
                         format!("Can be cancelled until {}", when(cutoff)),
                     ],
-                    None => vec![
+                    Kind::Daily { locked, .. } => vec![
+                        format!("In {}, locked for {}", span(lock - now), span(*locked)),
+                        format!("Can be skipped until {}", when(cutoff)),
+                    ],
+                    Kind::EndOfDay => vec![
                         format!("In {}, {cutoff_text}", span(lock - now)),
                         match left {
                             1 => "1 postponement left".into(),
@@ -774,25 +786,28 @@ impl App {
                         },
                     ],
                 };
-                let locked = one_off_for.unwrap_or(schedule_locked);
-                let title = format!("PC locks at {}", when(lock));
+                let locked = what.locked().unwrap_or(schedule_locked);
+                let title = locks_at(&what, lock);
                 let timeline = ahead(Some(cutoff), lock, locked);
                 (title, detail, Some(timeline), cutoff_soon)
             }
-            Status::CutoffPassed {
-                lock, one_off_for, ..
-            } => {
-                let detail = match one_off_for {
-                    Some(locked) => format!(
+            Status::CutoffPassed { lock, what, .. } => {
+                let detail = match &what {
+                    Kind::OneOff { locked } => format!(
                         "In {}, locked for {}. It can no longer be cancelled.",
                         span(lock - now),
-                        span(locked)
+                        span(*locked)
                     ),
-                    None => format!("In {}. The cutoff has passed.", span(lock - now)),
+                    Kind::Daily { locked, .. } => format!(
+                        "In {}, locked for {}. It can no longer be skipped.",
+                        span(lock - now),
+                        span(*locked)
+                    ),
+                    Kind::EndOfDay => format!("In {}. The cutoff has passed.", span(lock - now)),
                 };
-                let locked = one_off_for.unwrap_or(schedule_locked);
+                let locked = what.locked().unwrap_or(schedule_locked);
                 (
-                    format!("PC locks at {}", when(lock)),
+                    locks_at(&what, lock),
                     vec![detail],
                     Some(ahead(None, lock, locked)),
                     true,
@@ -845,14 +860,25 @@ impl App {
                     true,
                 )
             }
-            Status::Next { lock } => (
-                format!("Next PC lock {}", when(lock)),
+            Status::Next { lock, what } => (
+                match what.name() {
+                    Some(name) => format!("Next PC lock {}, {name}", when(lock)),
+                    None => format!("Next PC lock {}", when(lock)),
+                },
                 Vec::new(),
                 None,
                 false,
             ),
             Status::Skipped { .. } | Status::Hidden => return None,
         };
+        let lines = self.orch.lock_today();
+        let today = match lines.iter().any(|l| matches!(l.what, Kind::Daily { .. })) {
+            true => lines.iter().map(today_row).collect(),
+            false => Vec::new(),
+        };
+        if !today.is_empty() {
+            hover.today = lines;
+        }
         let content = Content {
             title,
             detail,
@@ -860,16 +886,30 @@ impl App {
             buttons,
             split,
             urgent,
+            today,
         };
         Some((content, hover))
     }
 
     /// A button on the hover card was clicked.
     fn lock_hover_clicked(&mut self, index: usize, hwnd: HWND) {
-        use crate::ui::lock_hover::{button_on_screen, ARROW};
+        use crate::ui::lock_hover::{button_on_screen, ARROW, ROW_EDIT, ROW_SKIP};
         let Some((_, hover)) = self.lock_hover.clone().filter(|(h, _)| *h == hwnd) else {
             return;
         };
+        if index & (ROW_EDIT | ROW_SKIP) != 0 {
+            let Some(line) = hover.today.get(index & 0xFFFF).cloned() else {
+                return;
+            };
+            if crate::ui::confirm::is_open() {
+                return;
+            }
+            return match (index & ROW_EDIT != 0, line.key) {
+                (true, Key::Daily { id, .. }) => self.edit_daily_lock(id),
+                (false, key) => self.skip_today_line(&line, key),
+                _ => {}
+            };
+        }
         if index & ARROW != 0 {
             let button = button_on_screen(hwnd, index & !ARROW);
             let lines = postpone_lines(hover.longest_postponement, hover.lock);
@@ -961,18 +1001,52 @@ impl App {
 
     /// Open the panel that sets a one-off lock, and set the lock it returns.
     fn open_lock_once(&mut self) {
+        self.open_lock_panel(crate::ui::lock_once::Opening::Once);
+    }
+
+    /// Open the lock panel on the daily lock `id`, to change or delete it.
+    fn edit_daily_lock(&mut self, id: u64) {
+        if let Some(lock) = self.orch.config.lock.daily_lock(id).cloned() {
+            self.open_lock_panel(crate::ui::lock_once::Opening::Edit(lock));
+        }
+    }
+
+    /// Skip one of today's locks from its line on the hover card, asking
+    /// first when it is strict.
+    fn skip_today_line(&mut self, line: &crate::lock::Line, key: Key) {
+        if line.strict {
+            let at = format_when(line.at, crate::os::lock::moment().wall);
+            let name = line.what.name().unwrap_or_else(|| "this lock".into());
+            let asked = self.ask(&crate::ui::confirm::Question {
+                eyebrow: "STRICT LOCK",
+                title: &format!("Skip {name} today?"),
+                body: &format!("The PC will not lock at {at}. It locks again tomorrow."),
+                keep: "Keep the lock",
+                action: "Skip today",
+            });
+            if !asked {
+                return;
+            }
+        }
+        let events = self.orch.skip_lock(Some(key));
+        self.apply_events(events);
+    }
+
+    /// Open the lock panel on the side `opening` says, and set, add, change or
+    /// delete the lock it returns.
+    fn open_lock_panel(&mut self, opening: crate::ui::lock_once::Opening) {
         if crate::ui::confirm::is_open() || crate::ui::lock_once::is_open() {
             return;
         }
         self.set_interactive(false);
-        let opened_with = self.orch.config.saved_locks.clone();
-        let outcome =
-            crate::ui::lock_once::ask(self.hwnd, self.lock_once_choice, opened_with.clone());
+        let action = crate::ui::lock_once::ask(
+            self.hwnd,
+            self.lock_once_choice,
+            opening,
+            self.orch.config.lock.daily.len(),
+        );
         self.set_interactive(true);
-        if outcome.saved != opened_with {
-            self.keep_saved_locks(outcome.saved);
-        }
-        match outcome.action {
+        match action {
             None => {}
             Some(crate::ui::lock_once::Action::Set(choice)) => {
                 self.lock_once_choice = crate::ui::lock_once::Choice {
@@ -984,50 +1058,78 @@ impl App {
                     .lock_once(choice.lead, choice.locked, choice.strict);
                 self.apply_events(events);
             }
-            Some(crate::ui::lock_once::Action::Saved(lock)) => self.set_saved_lock(&lock),
+            Some(crate::ui::lock_once::Action::Daily(lock)) => self.keep_daily_lock(lock),
+            Some(crate::ui::lock_once::Action::DeleteDaily(id)) => self.delete_daily_lock(id),
         }
     }
 
-    /// Store the saved locks the lock panel changed, and show the change in an
-    /// open Settings window.
-    fn keep_saved_locks(&mut self, saved: Vec<crate::config::SavedLock>) {
-        self.orch.config.saved_locks = saved;
-        let _ = self.orch.config.save();
-        if let Some(settings) = self.settings_hwnd {
-            crate::ui::settings::show_saved_locks(settings, &self.orch.config.saved_locks);
-        }
-    }
-
-    /// Set a saved lock, asking first when it could not be taken back.
-    fn set_saved_lock(&mut self, lock: &crate::config::SavedLock) {
-        if lock.needs_confirming() && !self.confirm_saved_lock(lock) {
-            return;
-        }
-        let events = self
-            .orch
-            .lock_once(lock.lead_minutes, lock.locked_minutes, lock.strict);
-        self.apply_events(events);
-    }
-
-    fn confirm_saved_lock(&mut self, lock: &crate::config::SavedLock) -> bool {
-        let fixed = lock.lead_minutes * 60_000 <= crate::lock::ONE_OFF_CUTOFF;
-        let body = match (fixed, lock.strict) {
-            (true, true) => "It can't be cancelled once set, and Exit is refused until it unlocks.",
-            (true, false) => "It can't be cancelled once set.",
-            (false, _) => {
-                "It's strict: once it can no longer be cancelled, Exit is refused until it unlocks."
+    /// Add `lock` to the schedule, or put it in place of the daily lock with
+    /// its id.
+    fn keep_daily_lock(&mut self, mut lock: crate::lock::settings::DailyLock) {
+        let mut config = self.orch.config.clone();
+        let daily = &mut config.lock.daily;
+        let verb = match daily.iter_mut().find(|d| lock.id != 0 && d.id == lock.id) {
+            Some(slot) => {
+                *slot = lock.clone();
+                "changed"
+            }
+            None => {
+                let seconds = crate::os::lock::moment().wall / 1000;
+                lock.id = crate::lock::settings::next_daily_id(daily, seconds.max(1) as u64);
+                daily.push(lock.clone());
+                "added"
             }
         };
-        self.ask(&crate::ui::confirm::Question {
-            eyebrow: "PC LOCK",
-            title: &format!(
-                "Lock in {} min for {} min?",
-                lock.lead_minutes, lock.locked_minutes
+        crate::audit::log(&format!("lock: daily lock {verb}"));
+        self.apply_daily_change(config, &lock.name);
+    }
+
+    /// Delete the daily lock `id`, once the user agrees.
+    fn delete_daily_lock(&mut self, id: u64) {
+        let Some(lock) = self.orch.config.lock.daily_lock(id).cloned() else {
+            return;
+        };
+        let asked = self.ask(&crate::ui::confirm::Question {
+            eyebrow: "DAILY LOCK",
+            title: &format!("Delete {}?", lock.name),
+            body: &format!(
+                "It will no longer lock the PC at {} {}.",
+                crate::os::localtime::format_time(lock.time),
+                crate::ui::lock_once::days_in_words(lock.days)
             ),
-            body,
-            keep: "Not now",
-            action: "Set lock",
-        })
+            keep: "Keep it",
+            action: "Delete",
+        });
+        if !asked {
+            return;
+        }
+        let mut config = self.orch.config.clone();
+        config.lock.daily.retain(|d| d.id != id);
+        crate::audit::log("lock: daily lock deleted");
+        self.apply_daily_change(config, &lock.name);
+    }
+
+    /// Save and apply a change to the daily locks, say when it starts later,
+    /// and show it in an open Settings window.
+    fn apply_daily_change(&mut self, mut config: Config, name: &str) {
+        config.lock.clamp();
+        match self.apply_config_quietly(config) {
+            Ok(false) => {}
+            Ok(true) => self.notices.push_back((
+                "The change starts later".into(),
+                format!(
+                    "Today's {name} lock is past its cutoff or in force, so the change \
+                     starts with its next lock."
+                ),
+            )),
+            Err(e) => self.notices.push_back((
+                "Settings not saved".into(),
+                format!("Your changes apply until the app closes. {e}"),
+            )),
+        }
+        if let Some(settings) = self.settings_hwnd {
+            crate::ui::settings::show_daily_locks(settings, &self.orch.config.lock.daily);
+        }
     }
 
     /// Skipping a strict lock is confirmed first.
@@ -1035,16 +1137,16 @@ impl App {
         let Status::Open {
             lock,
             strict: true,
-            one_off_for,
+            what,
             ..
         } = self.orch.lock_status()
         else {
             return true;
         };
         let at = format_when(lock, crate::os::lock::moment().wall);
-        let (title, action) = match one_off_for {
-            Some(_) => ("Cancel this lock?", "Cancel lock"),
-            None => ("Skip this lock?", "Skip"),
+        let (title, action) = match what {
+            Kind::OneOff { .. } => ("Cancel this lock?", "Cancel lock"),
+            _ => ("Skip this lock?", "Skip"),
         };
         self.ask(&crate::ui::confirm::Question {
             eyebrow: "STRICT LOCK",
@@ -1109,33 +1211,30 @@ impl App {
         Some(match self.orch.lock_status() {
             Status::Hidden => return None,
             Status::Open {
-                lock,
-                cutoff,
-                one_off_for: Some(locked),
-                ..
-            } => format!(
-                "Lock at {} for {} min (cutoff {})",
-                when(lock),
-                minutes(locked),
-                when(cutoff)
-            ),
-            Status::Open { lock, cutoff, .. } => {
-                format!("Lock at {} (cutoff {})", when(lock), when(cutoff))
+                lock, cutoff, what, ..
+            } => match what.locked() {
+                Some(locked) => format!(
+                    "{}Lock at {} for {} min (cutoff {})",
+                    name_first(&what),
+                    when(lock),
+                    minutes(locked),
+                    when(cutoff)
+                ),
+                None => format!("Lock at {} (cutoff {})", when(lock), when(cutoff)),
+            },
+            Status::CutoffPassed { lock, what, .. } => match what.locked() {
+                Some(locked) => format!(
+                    "{}Locks in {} min for {} min ({})",
+                    name_first(&what),
+                    minutes(lock - now),
+                    minutes(locked),
+                    when(lock)
+                ),
+                None => format!("Locks in {} min ({})", minutes(lock - now), when(lock)),
+            },
+            Status::Next { lock, what } => {
+                format!("{}Next lock: {}", name_first(&what), when(lock))
             }
-            Status::CutoffPassed {
-                lock,
-                one_off_for: Some(locked),
-                ..
-            } => format!(
-                "Locks in {} min for {} min ({})",
-                minutes(lock - now),
-                minutes(locked),
-                when(lock)
-            ),
-            Status::CutoffPassed { lock, .. } => {
-                format!("Locks in {} min ({})", minutes(lock - now), when(lock))
-            }
-            Status::Next { lock } => format!("Next lock: {}", when(lock)),
             Status::Skipped { next: Some(lock) } => {
                 format!("Lock skipped. Next lock: {}", when(lock))
             }
@@ -1160,19 +1259,6 @@ impl App {
             glyph::LOCK,
             letter(&keys.menu.lock_in),
         );
-        for (i, lock) in self.orch.config.saved_locks.iter().enumerate() {
-            let label = format!(
-                "{}\tin {} \u{b7} {}",
-                plain(&lock.name),
-                crate::ui::lock_once::short_minutes(lock.lead_minutes),
-                crate::ui::lock_once::short_minutes(lock.locked_minutes)
-            );
-            let glyph = match lock.emoji.is_empty() {
-                true => glyph::SAVED_LOCK,
-                false => lock.emoji.as_str(),
-            };
-            lines.line(MF_STRING, ID_SAVED_LOCK + i, &label, glyph, None);
-        }
         match self.orch.lock_status() {
             Status::Open {
                 key,
@@ -1180,7 +1266,7 @@ impl App {
                 left,
                 today,
                 postpone_minutes,
-                one_off_for,
+                what,
                 ..
             } => {
                 self.menu_lock_key = Some(key);
@@ -1205,10 +1291,11 @@ impl App {
                         None,
                     ),
                 }
-                let skip = match (one_off_for, today) {
-                    (Some(_), _) => "Cancel one-off lock".to_string(),
-                    (None, true) => "Skip today's lock".to_string(),
-                    (None, false) => format!("Skip the {} lock", when(lock)),
+                let skip = match (&what, today) {
+                    (Kind::OneOff { .. }, _) => "Cancel one-off lock".to_string(),
+                    (Kind::Daily { name, .. }, true) => format!("Skip {} today", plain(name)),
+                    (_, true) => "Skip today's lock".to_string(),
+                    (_, false) => format!("Skip the {} lock", when(lock)),
                 };
                 lines.line(
                     MF_STRING,
@@ -1677,9 +1764,29 @@ impl App {
             ID_LOCK_POSTPONE | ID_LOCK_SKIP | ID_LOCK_SKIP_LATE | ID_LOCK_END | ID_LOCK_ONCE => {
                 self.run_lock_action(id, self.menu_lock_key)
             }
-            n if (ID_SAVED_LOCK..ID_SAVED_LOCK + crate::config::MAX_SAVED_LOCKS).contains(&n) => {
-                if let Some(lock) = self.orch.config.saved_locks.get(n - ID_SAVED_LOCK).cloned() {
-                    self.set_saved_lock(&lock);
+            ID_DAILY_ADD => self.open_lock_panel(crate::ui::lock_once::Opening::NewDaily),
+            n if (ID_DAILY_EDIT..ID_DAILY_EDIT + MAX_DAILY_LOCKS).contains(&n) => {
+                if let Some(id) = self
+                    .orch
+                    .config
+                    .lock
+                    .daily
+                    .get(n - ID_DAILY_EDIT)
+                    .map(|d| d.id)
+                {
+                    self.edit_daily_lock(id);
+                }
+            }
+            n if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&n) => {
+                if let Some(id) = self
+                    .orch
+                    .config
+                    .lock
+                    .daily
+                    .get(n - ID_DAILY_DELETE)
+                    .map(|d| d.id)
+                {
+                    self.delete_daily_lock(id);
                 }
             }
             n if n > ID_LOCK_POSTPONE_BY && n < ID_PRESET_BASE => {
@@ -1741,6 +1848,15 @@ impl App {
         self.last_visual = None;
         self.refresh();
         saved.map(|()| deferred)
+    }
+
+    /// Run the menu command `id` once the current message is handled, as
+    /// Settings does for its daily-lock buttons so that the lock panel does
+    /// not open inside its window procedure.
+    pub fn post_command(&self, id: usize) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_COMMAND, WPARAM(id), LPARAM(0));
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -1920,7 +2036,6 @@ mod glyph {
     pub const QUIET: &str = "\u{E708}";
     pub const LOCK: &str = "\u{E72E}";
     pub const UNLOCK: &str = "\u{E785}";
-    pub const SAVED_LOCK: &str = "\u{E734}";
     pub const POSTPONE: &str = "\u{E823}";
     pub const SKIP_LOCK: &str = "\u{E711}";
     pub const WINDOW: &str = "\u{E7F4}";
@@ -2037,6 +2152,55 @@ unsafe fn postpone_menu(longest: i64, lock: i64) -> windows::core::Result<HMENU>
 const UNTIL_ABOUT: &str = "unlocking before this locks it again";
 
 /// A stretch of time as the hover card says it: "24 min", "2 h 5 min".
+/// A line of today's locks on the hover card.
+fn today_row(line: &crate::lock::Line) -> crate::ui::lock_hover::TodayRow {
+    use crate::lock::LineState;
+    let daily = matches!(line.what, Kind::Daily { .. });
+    let name = match &line.what {
+        Kind::EndOfDay => "End of day".to_string(),
+        Kind::OneOff { .. } => "One-off lock".to_string(),
+        Kind::Daily { .. } => line.what.name().unwrap_or_default(),
+    };
+    let state = match line.state {
+        LineState::Done => "Done",
+        LineState::Skipped => "Skipped",
+        LineState::Locked => "Locked now",
+        LineState::Missed => "Missed",
+        LineState::Next => "Next",
+        LineState::Later => "",
+    };
+    let open = matches!(line.state, LineState::Next | LineState::Later);
+    crate::ui::lock_hover::TodayRow {
+        time: crate::os::localtime::format_instant(line.at),
+        name,
+        state: state.into(),
+        now: matches!(line.state, LineState::Next | LineState::Locked),
+        past: matches!(
+            line.state,
+            LineState::Done | LineState::Skipped | LineState::Missed
+        ),
+        edit: daily,
+        skip: daily && open && line.can_skip,
+    }
+}
+
+/// "Lunch: " before a menu line about a daily lock.
+fn name_first(what: &Kind) -> String {
+    match what {
+        Kind::Daily { name, .. } => format!("{}: ", plain(name)),
+        _ => String::new(),
+    }
+}
+
+/// The title of the hover card for a lock not yet in force.
+fn locks_at(what: &Kind, lock: i64) -> String {
+    let at = format_when(lock, crate::os::lock::moment().wall);
+    match what.name() {
+        Some(name) => format!("{name} at {at}"),
+        None => format!("PC locks at {at}"),
+    }
+}
+
 fn span(ms: i64) -> String {
     let minutes = (ms.max(0) + 59_999) / 60_000;
     match minutes {

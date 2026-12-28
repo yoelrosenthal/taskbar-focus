@@ -1,6 +1,6 @@
 //! The rules that would genuinely hurt if they broke.
 
-use super::settings::{ClockTime, DayLock};
+use super::settings::{ClockTime, DailyLock, DayLock, Days};
 use super::*;
 
 /// Monday 2026-11-30.
@@ -480,4 +480,113 @@ fn many_one_off_locks_do_not_push_out_a_skipped_end_of_day_lock() {
         .iter()
         .any(|o| o.day == MONDAY && o.one_off.is_none() && o.skipped));
     assert!(pc.run_to(at(MONDAY, 18, 30)).is_empty());
+}
+
+fn daily(id: u64, h: u16, m: u16, locked: i64, strict: bool) -> DailyLock {
+    DailyLock {
+        id,
+        name: format!("Lock {id}"),
+        emoji: String::new(),
+        time: ClockTime(h * 60 + m),
+        days: Days(0x7F),
+        locked_minutes: locked,
+        strict,
+    }
+}
+
+fn with_daily(locks: Vec<DailyLock>) -> LockSettings {
+    LockSettings {
+        daily: locks,
+        ..settings(false)
+    }
+}
+
+#[test]
+fn two_daily_locks_lock_on_their_own_and_beside_the_end_of_day_lock() {
+    let s = with_daily(vec![daily(1, 12, 0, 30, false), daily(2, 15, 0, 5, false)]);
+    let mut pc = Pc::new(&s);
+    assert!(pc.run_to(at(MONDAY, 11, 59)).is_empty());
+    assert!(pc.run_to(at(MONDAY, 12, 0)).contains(&Effect::Lock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 12, 31));
+    pc.set_lock(LockState::Unlocked);
+    assert!(pc.run_to(at(MONDAY, 14, 50)).is_empty());
+    assert!(pc
+        .engine
+        .skip(Some(Key::Daily { id: 2, day: MONDAY }), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 17, 44)).is_empty());
+    assert!(pc.run_to(at(MONDAY, 17, 45)).contains(&Effect::Lock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 18, 1));
+    pc.set_lock(LockState::Unlocked);
+    let s2 = pc.engine.saved().accepted().clone();
+    pc.reopen(at(MONDAY, 18, 2), &s2);
+    assert!(
+        pc.run_to(at(MONDAY, 23, 0)).is_empty(),
+        "nothing locks twice"
+    );
+    assert!(pc.run_to(at(MONDAY + 1, 12, 0)).contains(&Effect::Lock));
+}
+
+#[test]
+fn deleting_a_strict_daily_lock_after_its_cutoff_does_not_cancel_it() {
+    let mut pc = Pc::new(&with_daily(vec![daily(1, 12, 0, 10, true)]));
+    pc.run_to(at(MONDAY, 11, 56));
+    assert!(pc.engine.exit_refused(pc.now, &Utc));
+    assert!(pc
+        .engine
+        .apply_settings(&with_daily(Vec::new()), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 12, 0)).contains(&Effect::Lock));
+
+    let mut pc = Pc::new(&with_daily(vec![daily(1, 12, 0, 10, true)]));
+    pc.run_to(at(MONDAY, 11, 50));
+    assert!(!pc
+        .engine
+        .apply_settings(&with_daily(Vec::new()), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 12, 30)).is_empty());
+}
+
+#[test]
+fn a_daily_lock_added_after_its_cutoff_waits_for_the_next_day() {
+    let mut pc = Pc::new(&settings(false));
+    pc.run_to(at(MONDAY, 11, 57));
+    let s = with_daily(vec![daily(1, 12, 0, 10, false)]);
+    assert!(pc.engine.apply_settings(&s, pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 12, 30)).is_empty());
+    assert!(pc.run_to(at(MONDAY + 1, 12, 0)).contains(&Effect::Lock));
+}
+
+#[test]
+fn a_daily_lock_just_after_midnight_belongs_to_its_own_date() {
+    let mut pc = Pc::new(&with_daily(vec![daily(1, 0, 2, 5, false)]));
+    pc.run_to(at(MONDAY, 23, 50));
+    let tomorrow = Key::Daily {
+        id: 1,
+        day: MONDAY + 1,
+    };
+    assert!(pc.engine.postpone(Some(tomorrow), Some(5), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY + 1, 0, 6)).is_empty());
+    assert!(pc.run_to(at(MONDAY + 1, 0, 7)).contains(&Effect::Lock));
+}
+
+#[test]
+fn many_one_off_locks_do_not_push_out_a_finished_daily_lock() {
+    let s = with_daily(vec![daily(1, 9, 30, 1, false)]);
+    let mut pc = Pc::new(&s);
+    assert!(pc.run_to(at(MONDAY, 9, 30)).contains(&Effect::Lock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 9, 32));
+    pc.set_lock(LockState::Unlocked);
+    for _ in 0..120 {
+        pc.engine.lock_once(30, 15, false, pc.now, &Utc).unwrap();
+        assert!(pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
+        pc.pass(1_000);
+        pc.tick();
+    }
+    let s2 = with_daily(vec![DailyLock {
+        time: ClockTime(10 * 60),
+        ..daily(1, 9, 30, 1, false)
+    }]);
+    assert!(pc.engine.apply_settings(&s2, pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 10, 30)).is_empty());
 }

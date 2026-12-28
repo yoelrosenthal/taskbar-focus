@@ -120,22 +120,27 @@ or less ahead can't be cancelled.
 A one-off lock doesn't change your end-of-day locks. Setting a new one replaces
 the one already set, until 5 minutes before it.
 
-#### Saved locks
+### Daily locks
 
-Locks you set often can be kept as buttons. In the **Lock in...** panel, set the
-lengths, press **+ Save** and type a name. The button then sets that lock with
-one press, and it also appears in the tray menu under **Lock in...**.
+A daily lock locks the PC at the same time on the days you pick, such as lunch
+at 12:30 on weekdays, besides the end-of-day lock. To add one, choose **Lock
+in...** in the tray menu and switch the panel to **Every day**. Give it a name
+and, if you like, an emoji, from the box left of the name or with **Win + .**,
+set the time with **−** and **+** (5 minutes a
+press, an hour with Shift) or a quick pick, choose the days, how long it stays
+locked, from 1 minute to 2 hours, and whether it is **Strict**, then press
+**Add to schedule**. There is room for six.
 
-Right-click a button to rename it, update it to what the panel shows, or delete
-it. You can also edit them under **Saved locks** on the PC lock page of
-Settings; clear a name there to remove that lock. There is room for four.
+Five minutes before a daily lock, a warning opens, and in the last minute the
+timer window counts the seconds. Until then you can postpone it, or skip it
+for today only; it locks again on its next day. A daily lock added less than 5
+minutes before its time starts on its next day.
 
-A button can carry an emoji, shown before its name and beside it in the tray
-menu. While typing the name, press the box to its left to pick one from a short
-list, or press **Win + .** to type any emoji.
-
-A saved lock that couldn't be cancelled once set, because it locks within 5
-minutes, or that is strict, asks before it is set.
+When there are daily locks, the card over the timer window lists all of
+today's locks: which are done, which is next, and the end-of-day lock. Press
+**✎** beside a daily lock to change or delete it, or **✕** to skip it today.
+They are also listed under **Daily locks** on the PC lock page of Settings,
+with **Edit** and a button that deletes them.
 
 ## Shortcuts
 

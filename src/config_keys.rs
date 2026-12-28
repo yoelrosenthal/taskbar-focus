@@ -40,7 +40,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
                 flatten(&join(name), v, out);
             }
         }
-        Value::Array(items) if items.iter().all(Value::is_table) => {
+        Value::Array(items) if is_group(items) => {
             for (i, v) in items.iter().enumerate() {
                 flatten(&join(&i.to_string()), v, out);
             }
@@ -58,7 +58,7 @@ pub fn get(config: &Config, key: &str) -> Result<String, KeyError> {
     match find(&root, key)? {
         Value::String(s) => Ok(s.clone()),
         Value::Table(_) => Err(not_a_value(key)),
-        Value::Array(items) if items.iter().all(Value::is_table) => Err(not_a_value(key)),
+        Value::Array(items) if is_group(items) => Err(not_a_value(key)),
         other => Ok(other.to_string()),
     }
 }
@@ -79,17 +79,15 @@ pub fn set(
             "{key} takes a 24-hour time, not `{value}`\n  taskbar-focus.exe --set {key} 17:30"
         )));
     }
-    if key.starts_with("saved_locks.")
-        && key.ends_with(".emoji")
-        && crate::config::clean_emoji(value).is_none()
-    {
+    let named = key.starts_with("lock.daily.");
+    if named && key.ends_with(".emoji") && crate::config::clean_emoji(value).is_none() {
         return Err(KeyError(format!(
             "{key} takes one emoji, not `{value}`\n  taskbar-focus.exe --set {key} \u{2615}"
         )));
     }
-    if key.starts_with("saved_locks.") && key.ends_with(".name") && value.trim().is_empty() {
+    if named && key.ends_with(".name") && value.trim().is_empty() {
         return Err(KeyError(format!(
-            "{key} cannot be empty; remove a saved lock in Settings or the lock panel"
+            "{key} cannot be empty; remove it in Settings or the lock panel"
         )));
     }
     let mut changed = with_value(config, key, value)?;
@@ -202,8 +200,9 @@ fn keep_active_preset(before: &Config, after: &mut Config, key: &str) -> Result<
 
 /// Whether going from `before` to `after` loosens strict mode, which a command
 /// may do only once someone agrees on screen: strict focus switched off, or
-/// any change to the PC lock while a lock day is strict, since its time,
-/// cutoff, postponements and locked period all decide how strict it is.
+/// any change to the PC lock while a lock day or a daily lock is strict, since
+/// its time, cutoff, postponements and locked period all decide how strict it
+/// is.
 pub fn weakens_strict(before: &Config, after: &Config) -> bool {
     if before.behavior.strict_focus && !after.behavior.strict_focus {
         return true;
@@ -212,7 +211,8 @@ pub fn weakens_strict(before: &Config, after: &Config) -> bool {
         let day = before.lock.day(d);
         day.enabled && day.strict
     });
-    strict_day && before.lock != after.lock
+    let strict_daily = before.lock.daily.iter().any(|d| d.strict && d.days.any());
+    (strict_day || strict_daily) && before.lock != after.lock
 }
 
 /// What `--set` prints: the setting as it now is, then anything that changed
@@ -246,7 +246,6 @@ fn with_value(config: &Config, key: &str, value: &str) -> Result<Config, KeyErro
         changed.presets = config.presets.clone();
     }
     changed.lock.clamp();
-    crate::config::clean_saved_locks(&mut changed.saved_locks);
     Ok(changed)
 }
 
@@ -280,7 +279,7 @@ fn parse_like(old: &Value, key: &str, value: &str) -> Result<Value, KeyError> {
             .map(Value::Float)
             .map_err(|_| wrong("a number", "25")),
         Value::String(_) => Ok(Value::String(value.to_string())),
-        Value::Array(items) if !items.iter().all(Value::is_table) => {
+        Value::Array(items) if !is_group(items) => {
             let example = old.to_string().replace(' ', "");
             format!("v = {value}")
                 .parse::<toml::Table>()
@@ -291,6 +290,13 @@ fn parse_like(old: &Value, key: &str, value: &str) -> Result<Value, KeyError> {
         }
         _ => Err(not_a_value(key)),
     }
+}
+
+/// Whether an array holds settings of its own, such as the daily locks,
+/// rather than being one value, such as a daily lock's days. An empty one is
+/// a value.
+fn is_group(items: &[Value]) -> bool {
+    !items.is_empty() && items.iter().all(Value::is_table)
 }
 
 fn not_a_value(key: &str) -> KeyError {

@@ -4,8 +4,8 @@
 //! session and the schedule, and returns what should happen. It never calls
 //! Windows, which is what makes the rules testable without locking a PC.
 //!
-//! One lock is an [`Occurrence`]: a day's end-of-day lock, or a one-off lock
-//! set by hand. It is pending until its first lock attempt, then has a locked
+//! One lock is an [`Occurrence`]: a day's end-of-day lock, one of its daily
+//! locks, or a one-off lock set by hand. It is pending until its first lock attempt, then has a locked
 //! period, and is then done. Vocabulary is defined in `GLOSSARY.md`.
 
 mod occurrence;
@@ -16,12 +16,12 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use occurrence::{Key, Moment, Zone, ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
-pub use view::{Action, Card, CardKind, Glance, Status};
+pub use occurrence::{Key, Kind, Moment, Zone, ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
+pub use view::{Action, Card, CardKind, Glance, Line, LineState, Status};
 
 use occurrence::{AwakeCountdown, Countdown, Fixed, Occurrence, Period, Rules};
 use serde::{Deserialize, Serialize};
-use settings::{postpone_lengths, weekday, Day, LockSettings, MINUTE};
+use settings::{postpone_lengths, weekday, ClockTime, Day, LockSettings, MINUTE};
 
 /// Length of the warning after a late return.
 const RETURN_WARNING: i64 = MINUTE;
@@ -34,7 +34,8 @@ const ZERO_PERIOD_RETRIES: i64 = MINUTE;
 const CONTINUOUS_WITHIN: i64 = 5_000;
 /// How many occurrences are remembered. They are dropped by number and not by
 /// age, so that moving the clock can neither lose one nor bring one back.
-const KEEP: usize = 40;
+/// It holds several far clock jumps' worth of days with every daily lock.
+const KEEP: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockState {
@@ -217,7 +218,33 @@ impl Engine {
         self.saved
             .occurrences
             .iter()
-            .find(|o| o.day == day && o.one_off.is_none())
+            .find(|o| o.day == day && o.end_of_day())
+    }
+
+    /// The daily lock `id` on `day`.
+    fn find_daily(&self, id: u64, day: Day) -> Option<&Occurrence> {
+        let key = Key::Daily { id, day };
+        self.saved.occurrences.iter().find(|o| o.key() == key)
+    }
+
+    /// Create the occurrences of `settings` near today that do not exist yet,
+    /// returning where the new ones start.
+    fn create_near(&mut self, settings: &LockSettings, now: Moment, zone: &dyn Zone) -> usize {
+        let first = self.saved.occurrences.len();
+        let today = zone.day_of(now.wall);
+        for day in today - 2..=today + 1 {
+            if settings.day(weekday(day)).enabled && self.find(day).is_none() {
+                self.saved.occurrences.push(Occurrence::new(day, settings));
+            }
+            for d in settings.daily.iter().filter(|d| d.days.has(weekday(day))) {
+                if self.find_daily(d.id, day).is_none() {
+                    let o = Occurrence::daily(day, d, settings);
+                    self.saved.occurrences.push(o);
+                }
+            }
+        }
+        self.dirty |= self.saved.occurrences.len() > first;
+        first
     }
 
     /// Set a one-off lock `lead` minutes from now that keeps the PC locked for
@@ -266,14 +293,9 @@ impl Engine {
 
     /// Create the occurrences near today, and fix those whose cutoff passed.
     fn prepare(&mut self, now: Moment, zone: &dyn Zone) {
-        let today = zone.day_of(now.wall);
-        for day in today - 2..=today + 1 {
-            if self.saved.accepted.day(weekday(day)).enabled && self.find(day).is_none() {
-                let o = Occurrence::new(day, &self.saved.accepted);
-                self.saved.occurrences.push(o);
-                self.dirty = true;
-            }
-        }
+        let accepted = std::mem::take(&mut self.saved.accepted);
+        self.create_near(&accepted, now, zone);
+        self.saved.accepted = accepted;
         self.prune(now, zone);
 
         for o in self.saved.occurrences.iter_mut() {
@@ -317,16 +339,12 @@ impl Engine {
         self.dirty = true;
         let mut deferred = false;
         let today = zone.day_of(now.wall);
-
-        for day in today - 2..=today + 1 {
-            if new.day(weekday(day)).enabled && self.find(day).is_none() {
-                let mut o = Occurrence::new(day, new);
-                o.cancelled = o.cutoff_instant(zone) <= now.wall;
-                deferred |= o.cancelled && day >= today;
-                self.saved.occurrences.push(o);
-            }
+        let first = self.create_near(new, now, zone);
+        for o in &mut self.saved.occurrences[first..] {
+            o.cancelled = o.cutoff_instant(zone) <= now.wall;
+            deferred |= o.cancelled && o.day >= today;
         }
-        for o in self.saved.occurrences.iter_mut() {
+        for o in &mut self.saved.occurrences[..first] {
             deferred |= revise(o, &old, new, now, zone);
         }
         self.prepare(now, zone);
@@ -646,12 +664,20 @@ impl Engine {
         true
     }
 
-    /// Skip a normal day's lock from its late-return warning.
-    pub fn skip_late(&mut self) -> bool {
-        let late = |o: &&mut Occurrence| o.warning_of_late_return() && !o.rules.day.strict;
-        let Some(o) = self.saved.occurrences.iter_mut().find(late) else {
+    /// Skip the lock whose late-return warning is shown, unless it is strict.
+    pub fn skip_late(&mut self, zone: &dyn Zone) -> bool {
+        let Some(o) = self
+            .saved
+            .occurrences
+            .iter_mut()
+            .filter(|o| o.warning_of_late_return())
+            .min_by_key(|o| o.lock_instant(zone))
+        else {
             return false;
         };
+        if o.rules.day.strict {
+            return false;
+        }
         o.skipped = true;
         self.dirty = true;
         true
@@ -677,8 +703,47 @@ impl Engine {
     }
 }
 
+/// Whether a lock is on for a date in some settings, and at what time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    enabled: bool,
+    time: ClockTime,
+}
+
+/// What `settings` say about the lock `o` is: whether it is on for its date
+/// and at what time, and the rules it would have.
+fn plan(o: &Occurrence, settings: &LockSettings) -> (Plan, Option<Rules>) {
+    match &o.daily {
+        None => {
+            let d = settings.day(weekday(o.day));
+            let plan = Plan {
+                enabled: d.enabled,
+                time: d.time,
+            };
+            (plan, Some(Rules::from(settings, o.day)))
+        }
+        Some(daily) => match settings.daily_on(daily.id, o.day) {
+            Some(d) => {
+                let plan = Plan {
+                    enabled: true,
+                    time: d.time,
+                };
+                (plan, Some(Rules::daily(settings, d)))
+            }
+            None => {
+                let plan = Plan {
+                    enabled: false,
+                    time: o.rules.day.time,
+                };
+                (plan, None)
+            }
+        },
+    }
+}
+
 /// Apply changed settings to one occurrence. Returns true when a change does
-/// not apply to it. A one-off lock keeps the rules it was set with.
+/// not apply to it. A one-off lock keeps the rules it was set with. A daily
+/// lock that was deleted, or taken off its weekday, counts as turned off.
 fn revise(
     o: &mut Occurrence,
     old: &LockSettings,
@@ -689,8 +754,13 @@ fn revise(
     if o.one_off.is_some() {
         return false;
     }
-    let (was, is) = (old.day(weekday(o.day)), new.day(weekday(o.day)));
-    let wanted = Rules::from(new, o.day);
+    if let Some(daily) = o.daily.as_mut() {
+        if let Some(d) = new.daily_lock(daily.id) {
+            daily.name = d.name.clone();
+            daily.emoji = d.emoji.clone();
+        }
+    }
+    let ((was, _), (is, wanted)) = (plan(o, old), plan(o, new));
     let today = zone.day_of(now.wall);
     let moved = is.enabled && (!was.enabled || was.time != is.time);
     if o.done {
@@ -701,12 +771,12 @@ fn revise(
         return moved && o.day >= today;
     }
     if o.immutable() {
-        return o.rules != wanted;
+        return wanted.as_ref() != Some(&o.rules);
     }
-    if !is.enabled {
+    let Some(wanted) = wanted.filter(|_| is.enabled) else {
         o.cancelled = true;
         return false;
-    }
+    };
     let mut fresh = o.clone();
     fresh.rules = wanted.clone();
     fresh.postponed = 0;

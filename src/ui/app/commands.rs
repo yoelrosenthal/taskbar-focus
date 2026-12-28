@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::App;
 use crate::cli::{exit, Command};
 use crate::config_keys::{self, START_WITH_WINDOWS};
-use crate::lock::Status;
+use crate::lock::{Kind, Status};
 use crate::orchestrator::UiEvent;
 use crate::os::localtime::format_when;
 use crate::timer::{Phase, State};
@@ -363,37 +363,27 @@ impl App {
                 cutoff,
                 left,
                 strict,
-                one_off_for,
+                what,
                 ..
             } => format!(
                 "{}locks at {}{}, cutoff {}, {left} postponement{} left{}",
-                if one_off_for.is_some() {
-                    "one-off, "
-                } else {
-                    ""
-                },
+                kind_prefix(&what),
                 when(lock),
-                for_minutes(one_off_for),
+                for_minutes(&what),
                 when(cutoff),
                 if left == 1 { "" } else { "s" },
                 if strict { ", strict" } else { "" }
             ),
-            Status::CutoffPassed {
-                lock,
-                strict,
-                one_off_for,
-            } => format!(
+            Status::CutoffPassed { lock, strict, what } => format!(
                 "{}locks at {}{}, the cutoff has passed{}",
-                if one_off_for.is_some() {
-                    "one-off, "
-                } else {
-                    ""
-                },
+                kind_prefix(&what),
                 when(lock),
-                for_minutes(one_off_for),
+                for_minutes(&what),
                 if strict { ", strict" } else { "" }
             ),
-            Status::Next { lock } => format!("next at {}", when(lock)),
+            Status::Next { lock, what } => {
+                format!("next at {}{}", when(lock), name_suffix(&what))
+            }
             Status::Skipped { next: Some(next) } => {
                 format!("skipped today, next at {}", when(next))
             }
@@ -457,24 +447,24 @@ impl App {
                 cutoff,
                 left,
                 strict,
-                one_off_for,
+                what,
                 ..
             } => format!(
-                "{{\"status\":\"open\",\"at\":{},\"cutoff\":{},\"postponements_left\":{left},\"strict\":{strict},\"one_off_minutes\":{}}}",
+                "{{\"status\":\"open\",\"at\":{},\"cutoff\":{},\"postponements_left\":{left},\"strict\":{strict},{}}}",
                 at(lock),
                 at(cutoff),
-                json_minutes(one_off_for)
+                json_kind(&what)
             ),
-            Status::CutoffPassed {
-                lock,
-                strict,
-                one_off_for,
-            } => format!(
-                "{{\"status\":\"cutoff_passed\",\"at\":{},\"strict\":{strict},\"one_off_minutes\":{}}}",
+            Status::CutoffPassed { lock, strict, what } => format!(
+                "{{\"status\":\"cutoff_passed\",\"at\":{},\"strict\":{strict},{}}}",
                 at(lock),
-                json_minutes(one_off_for)
+                json_kind(&what)
             ),
-            Status::Next { lock } => format!("{{\"status\":\"next\",\"at\":{}}}", at(lock)),
+            Status::Next { lock, what } => format!(
+                "{{\"status\":\"next\",\"at\":{},{}}}",
+                at(lock),
+                json_kind(&what)
+            ),
             Status::Skipped { next } => format!(
                 "{{\"status\":\"skipped\",\"next\":{}}}",
                 next.map_or("null".into(), at)
@@ -515,12 +505,47 @@ fn quote(s: &str) -> String {
     out
 }
 
-/// ", for 15 min" after a one-off lock's time, nothing for an end-of-day lock.
-fn for_minutes(one_off_for: Option<i64>) -> String {
-    one_off_for.map_or(String::new(), |ms| format!(", for {} min", ms / 60_000))
+/// ", for 15 min" after the time of a lock with a length of its own, nothing
+/// for an end-of-day lock.
+fn for_minutes(what: &Kind) -> String {
+    what.locked()
+        .map_or(String::new(), |ms| format!(", for {} min", ms / 60_000))
 }
 
-/// A one-off lock's length in minutes as JSON, `null` for an end-of-day lock.
-fn json_minutes(one_off_for: Option<i64>) -> String {
-    one_off_for.map_or("null".into(), |ms| (ms / 60_000).to_string())
+/// "one-off, " or "daily lock Lunch, " before a lock's time.
+fn kind_prefix(what: &Kind) -> String {
+    match what {
+        Kind::EndOfDay => String::new(),
+        Kind::OneOff { .. } => "one-off, ".into(),
+        Kind::Daily { name, .. } => format!("daily lock {name}, "),
+    }
+}
+
+/// " (Lunch)" after the time of a daily lock.
+fn name_suffix(what: &Kind) -> String {
+    match what {
+        Kind::Daily { name, .. } => format!(" ({name})"),
+        _ => String::new(),
+    }
+}
+
+/// The kind of a lock as JSON fields. `one_off_minutes` is kept for scripts
+/// written before daily locks.
+fn json_kind(what: &Kind) -> String {
+    let minutes = what
+        .locked()
+        .map_or("null".into(), |ms| (ms / 60_000).to_string());
+    let one_off = if what.is_one_off() {
+        minutes.as_str()
+    } else {
+        "null"
+    };
+    let (kind, name) = match what {
+        Kind::EndOfDay => ("end_of_day", "null".into()),
+        Kind::OneOff { .. } => ("one_off", "null".into()),
+        Kind::Daily { name, .. } => ("daily", quote(name)),
+    };
+    format!(
+        "\"kind\":\"{kind}\",\"name\":{name},\"minutes\":{minutes},\"one_off_minutes\":{one_off}"
+    )
 }

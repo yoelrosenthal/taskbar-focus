@@ -1,6 +1,7 @@
-//! One PC lock, end-of-day or one-off, and the clocks it is measured on.
+//! One PC lock, end-of-day, daily or one-off, and the clocks it is measured
+//! on.
 
-use super::settings::{weekday, Day, DayLock, LockSettings, MINUTE};
+use super::settings::{weekday, DailyLock, Day, DayLock, LockSettings, MINUTE};
 use serde::{Deserialize, Serialize};
 
 /// The current time, on every clock the rules need.
@@ -168,6 +169,13 @@ impl Rules {
         }
     }
 
+    /// The rules of a daily lock: those of a one-off lock, at its own time.
+    pub fn daily(settings: &LockSettings, daily: &DailyLock) -> Self {
+        let mut rules = Rules::one_off(settings, daily.locked_minutes * MINUTE, daily.strict);
+        rules.day.time = daily.time;
+        rules
+    }
+
     pub fn from(settings: &LockSettings, day: Day) -> Self {
         Rules {
             cutoff: settings.cutoff_minutes * MINUTE,
@@ -203,8 +211,61 @@ pub const ONE_OFF_LOCKED: (i64, i64) = (1, 120);
 pub enum Key {
     /// The end-of-day lock of this date.
     Day(Day),
+    /// The daily lock `id` on this date.
+    Daily { id: u64, day: Day },
     /// The one-off lock.
     OneOff,
+}
+
+/// What kind of lock something is about, with what the user is shown of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    EndOfDay,
+    /// `locked` is how long it keeps the PC locked, in ms.
+    OneOff {
+        locked: i64,
+    },
+    /// `locked` is how long it keeps the PC locked, in ms.
+    Daily {
+        locked: i64,
+        name: String,
+        emoji: String,
+    },
+}
+
+impl Kind {
+    /// How long the lock keeps the PC locked, in ms, for a lock with a length
+    /// of its own.
+    pub fn locked(&self) -> Option<i64> {
+        match self {
+            Kind::EndOfDay => None,
+            Kind::OneOff { locked } | Kind::Daily { locked, .. } => Some(*locked),
+        }
+    }
+
+    pub fn is_one_off(&self) -> bool {
+        matches!(self, Kind::OneOff { .. })
+    }
+
+    /// A daily lock's name, after its emoji.
+    pub fn name(&self) -> Option<String> {
+        match self {
+            Kind::Daily { name, emoji, .. } if emoji.is_empty() => Some(name.clone()),
+            Kind::Daily { name, emoji, .. } => Some(format!("{emoji} {name}")),
+            _ => None,
+        }
+    }
+}
+
+/// What sets a daily lock apart from an end-of-day lock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Daily {
+    /// The [`DailyLock`] it comes from.
+    pub id: u64,
+    /// Its name and emoji as last seen, kept for when it has been deleted.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emoji: String,
 }
 
 /// What sets a one-off lock apart from an end-of-day lock.
@@ -223,8 +284,9 @@ pub struct Period {
     pub left: Countdown,
 }
 
-/// One PC lock. An end-of-day lock is named by its original local date; a
-/// one-off lock carries the date it was set on and its own lock time.
+/// One PC lock. An end-of-day lock is named by its original local date, and a
+/// daily lock by that date and its id; a one-off lock carries the date it was
+/// set on and its own lock time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Occurrence {
     pub day: Day,
@@ -257,6 +319,9 @@ pub struct Occurrence {
     /// Set for a one-off lock. Missing from files written before they existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_off: Option<OneOff>,
+    /// Set for a daily lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<Daily>,
 }
 
 impl Occurrence {
@@ -277,6 +342,20 @@ impl Occurrence {
             period: None,
             late_short: None,
             one_off: None,
+            daily: None,
+        }
+    }
+
+    /// The occurrence of `daily` on `day`.
+    pub fn daily(day: Day, daily: &DailyLock, settings: &LockSettings) -> Self {
+        Occurrence {
+            rules: Rules::daily(settings, daily),
+            daily: Some(Daily {
+                id: daily.id,
+                name: daily.name.clone(),
+                emoji: daily.emoji.clone(),
+            }),
+            ..Occurrence::new(day, settings)
         }
     }
 
@@ -297,19 +376,37 @@ impl Occurrence {
     }
 
     pub fn key(&self) -> Key {
-        match self.one_off {
-            Some(_) => Key::OneOff,
-            None => Key::Day(self.day),
+        match (&self.one_off, &self.daily) {
+            (Some(_), _) => Key::OneOff,
+            (None, Some(d)) => Key::Daily {
+                id: d.id,
+                day: self.day,
+            },
+            (None, None) => Key::Day(self.day),
         }
     }
 
-    /// For a one-off lock, how long it keeps the PC locked, in ms.
-    pub fn one_off_for(&self) -> Option<i64> {
-        self.one_off.map(|_| self.rules.locked)
+    pub fn kind(&self) -> Kind {
+        let locked = self.rules.locked;
+        match (&self.one_off, &self.daily) {
+            (Some(_), _) => Kind::OneOff { locked },
+            (None, Some(d)) => Kind::Daily {
+                locked,
+                name: d.name.clone(),
+                emoji: d.emoji.clone(),
+            },
+            (None, None) => Kind::EndOfDay,
+        }
+    }
+
+    /// The end-of-day lock, as opposed to a daily or one-off one.
+    pub fn end_of_day(&self) -> bool {
+        self.one_off.is_none() && self.daily.is_none()
     }
 
     /// Bring values from an edited or damaged file into their allowed ranges.
     pub fn sanitize(&mut self, now: Moment) {
+        let own_length = !self.end_of_day();
         let r = &mut self.rules;
         r.cutoff = r.cutoff.clamp(0, 720 * MINUTE);
         r.warn_before_cutoff = r.warn_before_cutoff.clamp(0, 120 * MINUTE);
@@ -319,7 +416,7 @@ impl Occurrence {
         r.locked = r.locked.clamp(0, 120 * MINUTE);
         r.return_window = r.return_window.clamp(0, 240 * MINUTE);
         r.relock_delay = r.relock_delay.clamp(5_000, 300_000);
-        if self.one_off.is_some() {
+        if own_length {
             r.cutoff = ONE_OFF_CUTOFF;
             r.warn_before_cutoff = 0;
             r.warn_before_lock = ONE_OFF_CUTOFF;
