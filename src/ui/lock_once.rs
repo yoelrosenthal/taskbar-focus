@@ -10,7 +10,8 @@
 //!
 //! A daily lock's icon is picked in a searchable grid that opens over the panel
 //! from the box beside its name. The name and the search are ordinary Windows
-//! text boxes, so pasting, selecting and undoing work in them as everywhere.
+//! text boxes, so selecting and undoing work in them as everywhere, and
+//! [`crate::ui::paste`] puts several pasted lines on one.
 //!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
 //! length by one minute (five with Shift), Space switches Strict, Enter sets
@@ -37,13 +38,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::icons::{self, Icon};
+use crate::icons;
 use crate::lock::settings::{
     ClockTime, DailyLock, Days, DAILY_LOCKED, DAILY_LOCK_NAME_MAX, MAX_DAILY_LOCKS,
 };
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::{format_time, format_time_bare, format_when};
 use crate::ui::fluent::{self, hex, Shape};
+use crate::ui::icon_picker::Picker;
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
@@ -69,15 +71,13 @@ const DAY_LETTERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 pub enum Opening {
     /// "Just once", setting a one-off lock.
     Once,
-    /// "Every day", adding a daily lock.
-    NewDaily,
     /// Changing this daily lock, which can also be deleted from there.
     Edit(DailyLock),
 }
 
-/// A new daily lock as the panel first shows it: weekdays at half past
+/// A new daily lock before anything is changed in it: weekdays at half past
 /// twelve, for half an hour.
-fn new_daily() -> DailyLock {
+pub fn new_daily() -> DailyLock {
     DailyLock {
         id: 0,
         name: String::new(),
@@ -87,6 +87,11 @@ fn new_daily() -> DailyLock {
         locked_minutes: 30,
         strict: false,
     }
+}
+
+/// What a daily lock at `time` is called when it is left unnamed.
+pub fn name_after(time: ClockTime) -> String {
+    format!("{} lock", format_time(time))
 }
 
 /// What the panel sets.
@@ -120,65 +125,9 @@ pub enum Action {
     DeleteDaily(u64),
 }
 
-/// The icon picker, open under the icon box.
-struct Picker {
-    /// The icons the search finds.
-    found: Vec<&'static Icon>,
-    /// The one among them that Enter takes.
-    at: usize,
-    /// The first row of the grid in view.
-    top_row: usize,
-}
-
-impl Picker {
-    /// The icons `typed` finds, at the one called `current` when it is there.
-    fn new(typed: &str, current: &str) -> Self {
-        let found = icons::search(typed);
-        let at = found.iter().position(|i| i.name == current).unwrap_or(0);
-        let mut picker = Picker {
-            found,
-            at,
-            top_row: 0,
-        };
-        picker.reveal();
-        picker
-    }
-
-    fn rows(&self) -> usize {
-        self.found.len().div_ceil(GRID_COLUMNS)
-    }
-
-    /// Move by `by` icons, staying put rather than leaving the grid.
-    fn step(&mut self, by: isize) {
-        let to = self.at as isize + by;
-        if (0..self.found.len() as isize).contains(&to) {
-            self.at = to as usize;
-            self.reveal();
-        }
-    }
-
-    /// Scroll by `rows`, as far as the grid goes.
-    fn scroll(&mut self, rows: isize) {
-        let last = self.rows().saturating_sub(GRID_ROWS);
-        self.top_row = self.top_row.saturating_add_signed(rows).min(last);
-    }
-
-    /// Scroll until the icon at `at` is in view.
-    fn reveal(&mut self) {
-        let row = self.at / GRID_COLUMNS;
-        self.top_row = self.top_row.clamp((row + 1).saturating_sub(GRID_ROWS), row);
-    }
-
-    /// The icons in view, each with its place among those found and its square.
-    fn in_view(&self) -> impl Iterator<Item = (usize, &'static Icon, RECT)> + '_ {
-        let first = self.top_row * GRID_COLUMNS;
-        self.found
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(GRID_COLUMNS * GRID_ROWS)
-            .map(move |(i, icon)| (i, *icon, cell_rect(i - first)))
-    }
+/// The icon picker, open under the icon box, showing the icons `typed` finds.
+fn picker(typed: &str, current: &str) -> Picker {
+    Picker::new(typed, current, GRID_COLUMNS, GRID_ROWS)
 }
 
 /// The part of the panel the keyboard acts on.
@@ -328,7 +277,7 @@ impl State {
         let typed = unsafe { text_of(self.name_box) };
         let typed = typed.trim();
         let name = match typed.is_empty() {
-            true => format!("{} lock", format_time(self.daily.time)),
+            true => name_after(self.daily.time),
             false => typed.to_string(),
         };
         DailyLock {
@@ -584,7 +533,9 @@ fn hit(rc: RECT, x: i32, y: i32) -> bool {
 
 fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
     if let Some(picker) = &st.picker {
-        let cell = picker.in_view().find(|(_, _, rc)| hit(*rc, x, y));
+        let cell = picker
+            .in_view()
+            .find(|(_, _, place)| hit(cell_rect(*place), x, y));
         return Some(match cell {
             Some((i, _, _)) => Target::Cell(i),
             None if !st.daily.icon.is_empty() && hit(remove_rect(), x, y) => Target::RemoveIcon,
@@ -743,7 +694,6 @@ unsafe fn run(
         let x = work.left + ((work.right - work.left) - W) / 2;
         let (every_day, daily) = match opening {
             Opening::Once => (false, new_daily()),
-            Opening::NewDaily => (true, new_daily()),
             Opening::Edit(lock) => (true, lock),
         };
         EVERY_DAY.set(every_day);
@@ -1093,7 +1043,8 @@ unsafe fn paint_picker(hdc: HDC, st: &State, picker: &Picker) {
     fill_round_on(hdc, search, c(LIFTED), c(SUNKEN), c(FOCUS), 8);
     let lens = rect(search.left + 8, search.top, search.left + 28, search.bottom);
     fluent::paint_glyph(hdc, lens, "\u{E721}", 14, c(DIM));
-    for (i, icon, cell) in picker.in_view() {
+    for (i, icon, place) in picker.in_view() {
+        let cell = cell_rect(place);
         let chosen = icon.name == st.daily.icon;
         let back = match (chosen, i == picker.at) {
             (true, _) => c(INK),
@@ -1176,6 +1127,7 @@ unsafe fn text_box(hwnd: HWND, rc: RECT, font: HFONT, hint: &str) -> HWND {
     send(WM_SETFONT, font.0 as usize, 0);
     send(EM_SETLIMITTEXT, DAILY_LOCK_NAME_MAX, 0);
     send(EM_SETCUEBANNER, 1, wide(hint).as_pcwstr().0 as isize);
+    crate::ui::paste::accept_lines(edit);
     edit
 }
 
@@ -1218,7 +1170,7 @@ unsafe fn refresh(hwnd: HWND, st: &State) {
 unsafe fn open_picker(st: &mut State) {
     st.focus = Field::Icon;
     let _ = SetWindowTextW(st.search_box, PCWSTR::null());
-    st.picker = Some(Picker::new("", &st.daily.icon));
+    st.picker = Some(picker("", &st.daily.icon));
 }
 
 /// Take the icon at `index` among those found, close the picker and go on to
@@ -1257,10 +1209,6 @@ unsafe fn picker_key(st: &mut State, key: VIRTUAL_KEY) {
         return;
     };
     match key {
-        VK_LEFT => picker.step(-1),
-        VK_RIGHT => picker.step(1),
-        VK_UP => picker.step(-(GRID_COLUMNS as isize)),
-        VK_DOWN => picker.step(GRID_COLUMNS as isize),
         VK_RETURN => {
             let at = picker.at;
             pick_icon(st, at);
@@ -1270,7 +1218,9 @@ unsafe fn picker_key(st: &mut State, key: VIRTUAL_KEY) {
             st.picker = None;
             st.focus = Field::Name;
         }
-        _ => {}
+        _ => {
+            picker.arrow(key);
+        }
     }
 }
 
@@ -1561,7 +1511,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     refresh(hwnd, st);
                 }
                 EN_CHANGE if edit == st.search_box && st.picker.is_some() => {
-                    st.picker = Some(Picker::new(&text_of(edit), ""));
+                    st.picker = Some(picker(&text_of(edit), ""));
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 _ => {}

@@ -140,8 +140,10 @@ minutes before its time starts on its next day.
 When there are daily locks, the card over the timer window lists all of
 today's locks: which are done, which is next, and the end-of-day lock. Press
 **✎** beside a daily lock to change or delete it, or **✕** to skip it today.
-They are also listed under **Daily locks** on the PC lock page of Settings,
-with **Edit** and a button that deletes them.
+
+You can also do all of this in Settings: on the PC lock page, under **Daily
+locks**, press **+ Add daily lock** and fill in the lock right there. Each lock
+listed has **Edit** and a button that deletes it.
 
 ## Shortcuts
 
