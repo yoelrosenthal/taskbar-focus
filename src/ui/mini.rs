@@ -701,6 +701,19 @@ fn minutes_text(ms: i64) -> String {
     }
 }
 
+/// A one-off lock as the chip says it, longest first: how long until it locks,
+/// then how long it keeps the PC locked, as in "in 29m · 15m".
+fn one_off_texts(left: i64, locked: i64, with_in: bool) -> Vec<String> {
+    let (left, locked) = (minutes_text(left), minutes_text(locked));
+    let both = format!("{left} \u{b7} {locked}");
+    let mut texts = Vec::new();
+    if with_in {
+        texts.push(format!("in {both}"));
+    }
+    texts.extend([both, left]);
+    texts
+}
+
 /// Seconds until `ms` has passed, as `m:ss`.
 fn seconds_text(ms: i64) -> String {
     let seconds = (ms.max(0) + 999) / 1000;
@@ -755,8 +768,16 @@ fn lock_view(
         return Some(plain_chip(ChipLook::Quiet, vec!["Skipped".into()]));
     }
     let mut v = match glance? {
-        Glance::Ahead { lock, strict } => {
-            let mut v = plain_chip(ChipLook::Quiet, time_texts(None, lock));
+        Glance::Ahead {
+            lock,
+            strict,
+            one_off_for,
+        } => {
+            let texts = match one_off_for {
+                Some(locked) => one_off_texts(lock - now, locked, true),
+                None => time_texts(None, lock),
+            };
+            let mut v = plain_chip(ChipLook::Quiet, texts);
             v.fill = day_bar(lock);
             v.strict = strict;
             v.keep_phase = true;
@@ -773,8 +794,16 @@ fn lock_view(
             v.strict = strict;
             v
         }
-        Glance::Fixed { lock, strict } => {
-            let mut v = plain_chip(ChipLook::Solid, vec![minutes_text(lock - now)]);
+        Glance::Fixed {
+            lock,
+            strict,
+            one_off_for,
+        } => {
+            let texts = match one_off_for {
+                Some(locked) => one_off_texts(lock - now, locked, false),
+                None => vec![minutes_text(lock - now)],
+            };
+            let mut v = plain_chip(ChipLook::Solid, texts);
             v.strict = strict;
             v
         }
@@ -799,7 +828,7 @@ fn lock_view(
             v
         }
     };
-    if let (Some(Flash::Postponed { lock }), true) = (flash, v.show_chip) {
+    if let (Some(Flash::Postponed { lock } | Flash::Set { lock }), true) = (flash, v.show_chip) {
         v.texts = time_texts(Some("Lock"), lock);
         v.fit.0 = v.texts.first().map(|t| widest(t));
         v.keep_phase = false;

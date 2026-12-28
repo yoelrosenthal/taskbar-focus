@@ -1,0 +1,744 @@
+//! The panel that sets a one-off lock: when the PC locks, how long it stays
+//! locked, and whether the lock is strict.
+//!
+//! Drawn like the other cards and run like [`crate::ui::confirm`]: [`ask`]
+//! keeps a nested message loop until the panel is answered, so the caller must
+//! ignore other lock commands until it returns.
+//!
+//! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
+//! length by one minute (five with Shift), Space switches Strict, Enter sets
+//! the lock and Escape closes the panel.
+
+use std::sync::Once;
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
+use crate::os::localtime::format_when;
+use crate::ui::wide;
+
+const CLASS: &str = "TaskbarFocusLockOnce";
+const W: i32 = 400;
+const H: i32 = 428;
+const PAD: i32 = 24;
+/// How often the times in the summary are brought up to date, in ms.
+const REFRESH_MS: u32 = 5_000;
+const TIMER_REFRESH: usize = 1;
+
+/// The quick choices under each length, in minutes.
+const PICKS: [i64; 5] = [1, 5, 15, 30, 60];
+
+/// What the panel sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// Minutes until the PC locks.
+    pub lead: i64,
+    /// Minutes the PC stays locked.
+    pub locked: i64,
+    pub strict: bool,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Choice {
+            lead: 30,
+            locked: 15,
+            strict: false,
+        }
+    }
+}
+
+/// The part of the panel the keyboard acts on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Lead,
+    Locked,
+    Strict,
+}
+
+/// Something on the panel that can be clicked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Less(Field),
+    More(Field),
+    Pick(Field, i64),
+    Strict,
+    Cancel,
+    Set,
+}
+
+struct State {
+    choice: Choice,
+    focus: Field,
+    pressed: Option<Target>,
+    font_eyebrow: HFONT,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_small: HFONT,
+    answer: *mut Option<Choice>,
+    finished: *mut bool,
+}
+
+impl State {
+    fn change(&mut self, field: Field, by: i64) {
+        let (value, (low, high)) = match field {
+            Field::Lead => (&mut self.choice.lead, ONE_OFF_LEAD),
+            Field::Locked => (&mut self.choice.locked, ONE_OFF_LOCKED),
+            Field::Strict => return,
+        };
+        *value = (*value + by).clamp(low, high);
+    }
+
+    fn set(&mut self, field: Field, minutes: i64) {
+        let (value, (low, high)) = match field {
+            Field::Lead => (&mut self.choice.lead, ONE_OFF_LEAD),
+            Field::Locked => (&mut self.choice.locked, ONE_OFF_LOCKED),
+            Field::Strict => return,
+        };
+        *value = minutes.clamp(low, high);
+    }
+
+    fn value(&self, field: Field) -> i64 {
+        match field {
+            Field::Lead => self.choice.lead,
+            Field::Locked => self.choice.locked,
+            Field::Strict => 0,
+        }
+    }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((b as u32) << 16 | (g as u32) << 8 | r as u32)
+}
+
+const BG: (u8, u8, u8) = (0x22, 0x20, 0x1E);
+const RAISED: (u8, u8, u8) = (0x38, 0x34, 0x31);
+const SUNKEN: (u8, u8, u8) = (0x16, 0x14, 0x13);
+const EDGE: (u8, u8, u8) = (0x4A, 0x45, 0x41);
+const INK: (u8, u8, u8) = (0xF7, 0xF5, 0xF2);
+const DIM: (u8, u8, u8) = (0xA8, 0xA2, 0x9C);
+const FAINT: (u8, u8, u8) = (0x66, 0x5F, 0x59);
+const ACCENT: (u8, u8, u8) = (0xE8, 0x56, 0x3F);
+const FOCUS: (u8, u8, u8) = (0x8A, 0xB4, 0xFF);
+
+fn c(v: (u8, u8, u8)) -> COLORREF {
+    rgb(v.0, v.1, v.2)
+}
+
+/// Top of the row holding a field's label and its stepper or switch.
+fn row_top(field: Field) -> i32 {
+    match field {
+        Field::Lead => 74,
+        Field::Locked => 158,
+        Field::Strict => 242,
+    }
+}
+
+const ROW_H: i32 = 32;
+const STEP_W: i32 = 34;
+const VALUE_W: i32 = 96;
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn stepper_left() -> i32 {
+    W - PAD - 2 * STEP_W - VALUE_W
+}
+
+fn less_rect(field: Field) -> RECT {
+    let (l, t) = (stepper_left(), row_top(field));
+    rect(l, t, l + STEP_W, t + ROW_H)
+}
+
+fn value_rect(field: Field) -> RECT {
+    let (l, t) = (stepper_left() + STEP_W, row_top(field));
+    rect(l, t, l + VALUE_W, t + ROW_H)
+}
+
+fn more_rect(field: Field) -> RECT {
+    let (l, t) = (stepper_left() + STEP_W + VALUE_W, row_top(field));
+    rect(l, t, l + STEP_W, t + ROW_H)
+}
+
+fn pick_rect(field: Field, index: usize) -> RECT {
+    let gap = 6;
+    let count = PICKS.len() as i32;
+    let width = (W - 2 * PAD - gap * (count - 1)) / count;
+    let left = PAD + index as i32 * (width + gap);
+    let top = row_top(field) + ROW_H + 8;
+    rect(left, top, left + width, top + 26)
+}
+
+fn switch_rect() -> RECT {
+    let t = row_top(Field::Strict) + 5;
+    rect(W - PAD - 44, t, W - PAD, t + 22)
+}
+
+fn cancel_rect() -> RECT {
+    rect(PAD, H - 58, W / 2 - 5, H - 22)
+}
+
+fn set_rect() -> RECT {
+    rect(W / 2 + 5, H - 58, W - PAD, H - 22)
+}
+
+fn hit(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn target_at(x: i32, y: i32) -> Option<Target> {
+    for field in [Field::Lead, Field::Locked] {
+        if hit(less_rect(field), x, y) {
+            return Some(Target::Less(field));
+        }
+        if hit(more_rect(field), x, y) {
+            return Some(Target::More(field));
+        }
+        for (i, minutes) in PICKS.iter().enumerate() {
+            if hit(pick_rect(field, i), x, y) {
+                return Some(Target::Pick(field, *minutes));
+            }
+        }
+    }
+    let strict_row = rect(
+        PAD,
+        row_top(Field::Strict),
+        W - PAD,
+        row_top(Field::Strict) + ROW_H,
+    );
+    if hit(strict_row, x, y) {
+        return Some(Target::Strict);
+    }
+    if hit(cancel_rect(), x, y) {
+        return Some(Target::Cancel);
+    }
+    if hit(set_rect(), x, y) {
+        return Some(Target::Set);
+    }
+    None
+}
+
+/// The field a point belongs to, for the mouse wheel.
+fn field_at(y: i32) -> Option<Field> {
+    [Field::Lead, Field::Locked]
+        .into_iter()
+        .find(|&f| y >= row_top(f) && y < row_top(f) + ROW_H + 34)
+}
+
+fn register() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        let class = wide(CLASS);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class.as_pcwstr(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: crate::ui::app::shared_icon(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+}
+
+unsafe fn make_font(height: i32, weight: i32) -> HFONT {
+    let mut lf = LOGFONTW {
+        lfHeight: -height,
+        lfWeight: weight,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    for (slot, unit) in lf.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+        *slot = unit;
+    }
+    CreateFontIndirectW(&lf)
+}
+
+thread_local! {
+    /// The panel currently open.
+    static OPEN: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
+}
+
+/// Whether the panel is open.
+pub fn is_open() -> bool {
+    !OPEN.get().is_invalid()
+}
+
+/// Ask for a one-off lock, starting from `start`. `None` when the panel was
+/// closed without setting one.
+pub fn ask(owner: HWND, start: Choice) -> Option<Choice> {
+    register();
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let work = crate::ui::alert::monitor_work(owner);
+        let x = work.left + ((work.right - work.left) - W) / 2;
+        let y = work.top + ((work.bottom - work.top) - H) / 2;
+        let mut answer = None;
+        let mut finished = false;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            wide(CLASS).as_pcwstr(),
+            wide("Lock the PC").as_pcwstr(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            W,
+            H,
+            Some(owner),
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        let st = Box::new(State {
+            choice: Choice {
+                lead: start.lead.clamp(ONE_OFF_LEAD.0, ONE_OFF_LEAD.1),
+                locked: start.locked.clamp(ONE_OFF_LOCKED.0, ONE_OFF_LOCKED.1),
+                strict: start.strict,
+            },
+            focus: Field::Lead,
+            pressed: None,
+            font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
+            font_title: make_font(24, FW_SEMIBOLD.0 as i32),
+            font_body: make_font(15, FW_NORMAL.0 as i32),
+            font_small: make_font(13, FW_NORMAL.0 as i32),
+            answer: &mut answer,
+            finished: &mut finished,
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        SetTimer(Some(hwnd), TIMER_REFRESH, REFRESH_MS, None);
+        let _ = SetForegroundWindow(hwnd);
+        OPEN.set(hwnd);
+        let mut msg = MSG::default();
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                0 => {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                -1 => break,
+                _ => {}
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if finished || !IsWindow(Some(hwnd)).as_bool() {
+                break;
+            }
+        }
+        OPEN.set(HWND::default());
+        answer
+    }
+}
+
+/// The two lines under the choices: when the PC locks and unlocks, and until
+/// when the lock can be cancelled.
+fn summary(choice: Choice, now: i64) -> (String, String) {
+    let lock = now + choice.lead * 60_000;
+    let until = lock + choice.locked * 60_000;
+    let first = format!(
+        "Locks at {} for {} min, until {}.",
+        format_when(lock, now),
+        choice.locked,
+        format_when(until, now)
+    );
+    let cutoff = lock - ONE_OFF_CUTOFF;
+    let cancel = match cutoff > now {
+        true => format!("Can be cancelled until {}.", format_when(cutoff, now)),
+        false => "Can't be cancelled once set.".into(),
+    };
+    let second = match choice.strict {
+        true => format!("{cancel} Strict: no Exit until it unlocks."),
+        false => cancel,
+    };
+    (first, second)
+}
+
+unsafe fn fill_round(hdc: HDC, rc: RECT, fill: COLORREF, edge: COLORREF, radius: i32) {
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, edge);
+    let old_brush = SelectObject(hdc, brush.into());
+    let old_pen = SelectObject(hdc, pen.into());
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(pen.into());
+}
+
+unsafe fn text(
+    hdc: HDC,
+    s: &str,
+    mut rc: RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: DRAW_TEXT_FORMAT,
+) {
+    let old = SelectObject(hdc, font.into());
+    SetTextColor(hdc, color);
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    DrawTextW(hdc, &mut wide, &mut rc, flags | DT_NOPREFIX);
+    SelectObject(hdc, old);
+}
+
+const ONE_LINE: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0);
+const CENTRED: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0 | DT_CENTER.0);
+
+unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
+    let top = row_top(field);
+    text(
+        hdc,
+        label,
+        rect(PAD, top, stepper_left() - 8, top + ROW_H),
+        st.font_body,
+        c(INK),
+        ONE_LINE,
+    );
+    let (low, high) = match field {
+        Field::Lead => ONE_OFF_LEAD,
+        _ => ONE_OFF_LOCKED,
+    };
+    let value = st.value(field);
+    let whole = rect(
+        less_rect(field).left,
+        top,
+        more_rect(field).right,
+        top + ROW_H,
+    );
+    let edge = if st.focus == field { c(FOCUS) } else { c(EDGE) };
+    fill_round(hdc, whole, c(SUNKEN), edge, 8);
+    for (rc, glyph, enabled, target) in [
+        (
+            less_rect(field),
+            "\u{2212}",
+            value > low,
+            Target::Less(field),
+        ),
+        (more_rect(field), "+", value < high, Target::More(field)),
+    ] {
+        if st.pressed == Some(target) && enabled {
+            let inner = rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1);
+            fill_round(hdc, inner, c(RAISED), c(RAISED), 6);
+        }
+        let ink = if enabled { c(INK) } else { c(FAINT) };
+        text(hdc, glyph, rc, st.font_body, ink, CENTRED);
+    }
+    let v = value_rect(field);
+    let line = CreatePen(PS_SOLID, 1, c(EDGE));
+    let old = SelectObject(hdc, line.into());
+    for x in [v.left, v.right] {
+        let _ = MoveToEx(hdc, x, v.top + 1, None);
+        let _ = LineTo(hdc, x, v.bottom - 1);
+    }
+    SelectObject(hdc, old);
+    let _ = DeleteObject(line.into());
+    text(
+        hdc,
+        &format!("{value} min"),
+        v,
+        st.font_body,
+        c(INK),
+        CENTRED,
+    );
+    for (i, minutes) in PICKS.iter().enumerate() {
+        let rc = pick_rect(field, i);
+        let chosen = value == *minutes;
+        let (fill, ink) = if chosen {
+            (c(INK), c(BG))
+        } else {
+            (c(RAISED), c(DIM))
+        };
+        fill_round(hdc, rc, fill, fill, 6);
+        text(hdc, &minutes.to_string(), rc, st.font_small, ink, CENTRED);
+    }
+}
+
+unsafe fn paint(hwnd: HWND, st: &State) {
+    let mut ps = PAINTSTRUCT::default();
+    let screen = BeginPaint(hwnd, &mut ps);
+    let hdc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, W, H);
+    let old_bitmap = SelectObject(hdc, bitmap.into());
+    let all = rect(0, 0, W, H);
+    let bg = CreateSolidBrush(c(BG));
+    FillRect(hdc, &all, bg);
+    let _ = DeleteObject(bg.into());
+    let stripe = CreateSolidBrush(c(ACCENT));
+    FillRect(hdc, &rect(0, 0, W, 5), stripe);
+    let _ = DeleteObject(stripe.into());
+    SetBkMode(hdc, TRANSPARENT);
+
+    crate::ui::paint_header(
+        hdc,
+        rect(PAD, 20, W - PAD, 40),
+        st.font_eyebrow,
+        rgb(0xD2, 0xCB, 0xC4),
+        "PC LOCK",
+    );
+    text(
+        hdc,
+        "Lock the PC",
+        rect(PAD, 40, W - PAD, 70),
+        st.font_title,
+        c(INK),
+        ONE_LINE,
+    );
+
+    paint_stepper(hdc, st, Field::Lead, "Lock in");
+    paint_stepper(hdc, st, Field::Locked, "Keep locked for");
+
+    let top = row_top(Field::Strict);
+    text(
+        hdc,
+        "Strict",
+        rect(PAD, top, PAD + 60, top + ROW_H),
+        st.font_body,
+        c(INK),
+        ONE_LINE,
+    );
+    text(
+        hdc,
+        "no Exit, and no ending it early",
+        rect(PAD + 52, top, W - PAD - 52, top + ROW_H),
+        st.font_small,
+        c(DIM),
+        DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0),
+    );
+    let sw = switch_rect();
+    let (fill, knob) = if st.choice.strict {
+        (c(ACCENT), c(BG))
+    } else {
+        (c(BG), c(DIM))
+    };
+    let edge = if st.focus == Field::Strict {
+        c(FOCUS)
+    } else if st.choice.strict {
+        c(ACCENT)
+    } else {
+        c(DIM)
+    };
+    fill_round(hdc, sw, fill, edge, 22);
+    let kx = if st.choice.strict {
+        sw.right - 18
+    } else {
+        sw.left + 5
+    };
+    fill_round(
+        hdc,
+        rect(kx, sw.top + 5, kx + 12, sw.top + 17),
+        knob,
+        knob,
+        12,
+    );
+
+    let divider = CreateSolidBrush(rgb(0x3D, 0x39, 0x36));
+    FillRect(
+        hdc,
+        &rect(PAD, top + ROW_H + 14, W - PAD, top + ROW_H + 15),
+        divider,
+    );
+    let _ = DeleteObject(divider.into());
+    let now = crate::os::lock::moment().wall;
+    let (first, second) = summary(st.choice, now);
+    let lines_top = top + ROW_H + 24;
+    text(
+        hdc,
+        &first,
+        rect(PAD, lines_top, W - PAD, lines_top + 22),
+        st.font_body,
+        c(INK),
+        DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0),
+    );
+    text(
+        hdc,
+        &second,
+        rect(PAD, lines_top + 22, W - PAD, lines_top + 44),
+        st.font_small,
+        c(DIM),
+        DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0),
+    );
+
+    let cancel_fill = if st.pressed == Some(Target::Cancel) {
+        c(EDGE)
+    } else {
+        c(RAISED)
+    };
+    fill_round(hdc, cancel_rect(), cancel_fill, cancel_fill, 10);
+    text(hdc, "Cancel", cancel_rect(), st.font_body, c(INK), CENTRED);
+    let set_fill = if st.pressed == Some(Target::Set) {
+        rgb(0xC4, 0x46, 0x32)
+    } else {
+        c(ACCENT)
+    };
+    fill_round(hdc, set_rect(), set_fill, set_fill, 10);
+    text(
+        hdc,
+        "Set lock",
+        set_rect(),
+        st.font_body,
+        rgb(0xFF, 0xFF, 0xFF),
+        CENTRED,
+    );
+
+    let _ = BitBlt(screen, 0, 0, W, H, Some(hdc), 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bitmap);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(hdc);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe fn finish(hwnd: HWND, answer: Option<Choice>) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+    if !ptr.is_null() {
+        *(*ptr).answer = answer;
+        *(*ptr).finished = true;
+    }
+    let _ = DestroyWindow(hwnd);
+}
+
+fn point(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
+    match target {
+        Target::Less(f) => {
+            st.focus = f;
+            st.change(f, -1);
+        }
+        Target::More(f) => {
+            st.focus = f;
+            st.change(f, 1);
+        }
+        Target::Pick(f, minutes) => {
+            st.focus = f;
+            st.set(f, minutes);
+        }
+        Target::Strict => {
+            st.focus = Field::Strict;
+            st.choice.strict = !st.choice.strict;
+        }
+        Target::Cancel => return finish(hwnd, None),
+        Target::Set => return finish(hwnd, Some(st.choice)),
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_PAINT => {
+            paint(hwnd, st);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = point(lparam);
+            st.pressed = target_at(x, y);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = point(lparam);
+            let was = st.pressed.take();
+            match was {
+                Some(t) if target_at(x, y) == Some(t) => press(hwnd, st, t),
+                _ => {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT {
+                x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
+            if let Some(field) = field_at(p.y) {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                st.focus = field;
+                st.change(field, if delta > 0 { 1 } else { -1 });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let key = wparam.0 as u16;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let step = if shift { 5 } else { 1 };
+            match key {
+                k if k == VK_ESCAPE.0 => {
+                    finish(hwnd, None);
+                    return LRESULT(0);
+                }
+                k if k == VK_RETURN.0 => {
+                    let choice = st.choice;
+                    finish(hwnd, Some(choice));
+                    return LRESULT(0);
+                }
+                k if k == VK_TAB.0 => {
+                    let order = [Field::Lead, Field::Locked, Field::Strict];
+                    let at = order.iter().position(|f| *f == st.focus).unwrap_or(0);
+                    let next = if shift { at + order.len() - 1 } else { at + 1 };
+                    st.focus = order[next % order.len()];
+                }
+                k if k == VK_UP.0 || k == VK_RIGHT.0 => st.change(st.focus, step),
+                k if k == VK_DOWN.0 || k == VK_LEFT.0 => st.change(st.focus, -step),
+                k if k == VK_SPACE.0 && st.focus == Field::Strict => {
+                    st.choice.strict = !st.choice.strict
+                }
+                _ => return LRESULT(0),
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let st = Box::from_raw(ptr);
+            *st.finished = true;
+            for font in [st.font_eyebrow, st.font_title, st.font_body, st.font_small] {
+                let _ = DeleteObject(font.into());
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

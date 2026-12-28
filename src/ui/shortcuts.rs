@@ -34,7 +34,7 @@ pub struct Shortcut {
 }
 
 /// Every changeable shortcut, in the order the settings window shows them.
-pub const ALL: [Shortcut; 19] = [
+pub const ALL: [Shortcut; 20] = [
     Shortcut {
         place: Place::Menu,
         label: "Start focus",
@@ -76,6 +76,13 @@ pub const ALL: [Shortcut; 19] = [
         icon: "\u{E8FD}",
         get: |s| &s.menu.preset,
         slot: |s| &mut s.menu.preset,
+    },
+    Shortcut {
+        place: Place::Menu,
+        label: "Lock the PC once",
+        icon: "\u{E72E}",
+        get: |s| &s.menu.lock_in,
+        slot: |s| &mut s.menu.lock_in,
     },
     Shortcut {
         place: Place::Menu,

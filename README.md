@@ -104,6 +104,22 @@ and your password always work.
 The lock only happens while the app is running, so turn on **Start with
 Windows**.
 
+### Lock once
+
+To lock the PC once, choose **Lock in...** in the tray menu. Pick how soon it
+locks and how long it stays locked, from 1 minute up, and whether it is
+**Strict**. The panel shows when the PC locks and when it unlocks before you
+set it.
+
+The timer window counts down to the lock and shows how long it lasts. You can
+cancel or postpone the lock until 5 minutes before it, from the tray menu or
+the card over the timer window. Five minutes before, a warning opens, and in
+the last minute the timer window counts the seconds. A lock set less than 5
+minutes ahead can't be cancelled.
+
+A one-off lock doesn't change your end-of-day locks. Setting a new one replaces
+the one already set, until 5 minutes before it.
+
 ## Shortcuts
 
 | Action | Default |
@@ -125,6 +141,7 @@ taskbar-focus --start                  # also --break, --pause, --resume, --stop
 taskbar-focus --status                 # the timer and the next PC lock
 taskbar-focus --status --json          # the same, as JSON
 taskbar-focus --postpone-lock 15       # also --skip-lock, --end-locked-period
+taskbar-focus --lock-in 30 --for 15    # lock once, 30 min from now, for 15 min
 taskbar-focus --hide-timer             # also --show-timer, --reset-timer, --settings
 taskbar-focus --list-settings          # every setting as name = value
 taskbar-focus --get lock.friday.time

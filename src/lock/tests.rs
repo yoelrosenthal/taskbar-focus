@@ -381,7 +381,7 @@ fn a_far_clock_jump_keeps_skips_and_strict_locks() {
 
     let mut pc = Pc::new(&settings(false));
     pc.run_to(at(MONDAY, 12, 0));
-    assert!(pc.engine.skip(Some(MONDAY), pc.now, &Utc));
+    assert!(pc.engine.skip(Some(Key::Day(MONDAY)), pc.now, &Utc));
     pc.now.wall += 20 * DAY_MS;
     pc.tick();
     pc.now.wall -= 20 * DAY_MS;
@@ -398,6 +398,79 @@ fn skipping_acts_only_on_the_lock_that_was_shown() {
     };
     let mut pc = Pc::new(&s);
     pc.run_to(at(MONDAY, 17, 16));
-    assert!(!pc.engine.skip(Some(MONDAY), pc.now, &Utc));
-    assert!(pc.engine.skip(Some(MONDAY + 1), pc.now, &Utc));
+    assert!(!pc.engine.skip(Some(Key::Day(MONDAY)), pc.now, &Utc));
+    assert!(pc.engine.skip(Some(Key::Day(MONDAY + 1)), pc.now, &Utc));
+}
+
+#[test]
+fn a_one_off_lock_inside_its_cutoff_is_fixed_and_keeps_its_own_length() {
+    let mut pc = Pc::new(&settings(false));
+    assert_eq!(pc.engine.lock_once(1, 1, false, pc.now, &Utc), Ok(()));
+    assert!(!pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
+    assert!(
+        pc.engine.lock_once(30, 15, false, pc.now, &Utc).is_err(),
+        "a fixed one-off lock is not replaced"
+    );
+    assert_eq!(pc.card(), None, "no warning for a lock just set");
+    assert!(pc.run_to(at(MONDAY, 9, 1)).contains(&Effect::Lock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 9, 1) + 30_000);
+    pc.set_lock(LockState::Unlocked);
+    assert_eq!(pc.card(), Some(CardKind::Relock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 9, 2) + 1_000);
+    pc.set_lock(LockState::Unlocked);
+    assert!(pc.run_to(at(MONDAY, 12, 0)).is_empty());
+}
+
+#[test]
+fn a_one_off_lock_survives_a_restart_and_a_schedule_change() {
+    let mut pc = Pc::new(&settings(false));
+    pc.engine.lock_once(30, 15, false, pc.now, &Utc).unwrap();
+    pc.run_to(at(MONDAY, 9, 10));
+    pc.reopen(at(MONDAY, 9, 12), &LockSettings::default());
+    assert!(pc.run_to(at(MONDAY, 9, 24)).is_empty());
+    assert!(pc.engine.postpone(Some(Key::OneOff), Some(5), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 9, 34)).is_empty());
+    assert!(!pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 9, 35)).contains(&Effect::Lock));
+}
+
+#[test]
+fn a_one_off_lock_beside_the_end_of_day_lock_is_handled_on_its_own() {
+    let mut pc = Pc::new(&settings(false));
+    pc.run_to(at(MONDAY, 17, 0));
+    pc.engine.lock_once(30, 30, false, pc.now, &Utc).unwrap();
+    assert!(pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
+    assert!(pc.run_to(at(MONDAY, 17, 30)).is_empty());
+
+    pc.run_to(at(MONDAY, 17, 39));
+    pc.engine.lock_once(1, 10, false, pc.now, &Utc).unwrap();
+    assert!(pc.run_to(at(MONDAY, 17, 40)).contains(&Effect::Lock));
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 17, 55));
+    pc.set_lock(LockState::Unlocked);
+    assert_eq!(
+        pc.card(),
+        Some(CardKind::Relock),
+        "the end-of-day lock at 17:45 keeps the PC locked until 18:00"
+    );
+    pc.set_lock(LockState::Locked);
+    pc.run_to(at(MONDAY, 18, 1));
+    pc.set_lock(LockState::Unlocked);
+    assert!(pc.run_to(at(MONDAY, 19, 0)).is_empty());
+}
+
+#[test]
+fn many_one_off_locks_do_not_push_out_a_skipped_end_of_day_lock() {
+    let mut pc = Pc::new(&settings(false));
+    assert!(pc.engine.skip(Some(Key::Day(MONDAY)), pc.now, &Utc));
+    for _ in 0..45 {
+        pc.engine.lock_once(30, 15, false, pc.now, &Utc).unwrap();
+        assert!(pc.engine.skip(Some(Key::OneOff), pc.now, &Utc));
+        pc.pass(1_000);
+        pc.tick();
+    }
+    assert!(pc.engine.saved().occurrences.len() <= 5);
+    assert!(pc.run_to(at(MONDAY, 18, 30)).is_empty());
 }

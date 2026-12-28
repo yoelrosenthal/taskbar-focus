@@ -1,4 +1,4 @@
-//! One day's PC lock, and the clocks it is measured on.
+//! One PC lock, end-of-day or one-off, and the clocks it is measured on.
 
 use super::settings::{weekday, Day, DayLock, LockSettings, MINUTE};
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,26 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// The rules of a one-off lock: the postponement and return settings of the
+    /// schedule, with its own cutoff, warning, length and strictness.
+    pub fn one_off(settings: &LockSettings, locked: i64, strict: bool) -> Self {
+        Rules {
+            cutoff: ONE_OFF_CUTOFF,
+            warn_before_cutoff: 0,
+            warn_before_lock: ONE_OFF_CUTOFF,
+            postpone: settings.postpone_minutes * MINUTE,
+            max_postponements: settings.max_postponements,
+            locked,
+            return_window: settings.return_window_minutes * MINUTE,
+            relock_delay: (settings.relock_delay_seconds * 1000).min(ONE_OFF_RELOCK_DELAY),
+            day: DayLock {
+                enabled: true,
+                strict,
+                ..DayLock::default()
+            },
+        }
+    }
+
     pub fn from(settings: &LockSettings, day: Day) -> Self {
         Rules {
             cutoff: settings.cutoff_minutes * MINUTE,
@@ -163,6 +183,37 @@ impl Rules {
     }
 }
 
+/// How long before a one-off lock its cutoff falls, and its warning opens.
+pub const ONE_OFF_CUTOFF: i64 = 5 * MINUTE;
+
+/// The longest time a one-off lock allows between an early unlock and locking
+/// again, in ms. A longer one could outlast a locked period of one minute.
+pub const ONE_OFF_RELOCK_DELAY: i64 = 10_000;
+
+/// The shortest and longest wait before a one-off lock, in minutes.
+pub const ONE_OFF_LEAD: (i64, i64) = (1, 720);
+
+/// The shortest and longest locked period of a one-off lock, in minutes. It is
+/// never zero: a one-off lock always keeps the PC locked for a while.
+pub const ONE_OFF_LOCKED: (i64, i64) = (1, 120);
+
+/// Which lock an occurrence is, as the user picks it out. At most one one-off
+/// lock is open at a time, so it needs no more than its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// The end-of-day lock of this date.
+    Day(Day),
+    /// The one-off lock.
+    OneOff,
+}
+
+/// What sets a one-off lock apart from an end-of-day lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneOff {
+    /// The lock time chosen when it was set, in Unix ms, before postponements.
+    pub at: i64,
+}
+
 /// The time after a lock during which the PC must stay locked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Period {
@@ -172,7 +223,8 @@ pub struct Period {
     pub left: Countdown,
 }
 
-/// One day's PC lock, named by its original local date.
+/// One PC lock. An end-of-day lock is named by its original local date; a
+/// one-off lock carries the date it was set on and its own lock time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Occurrence {
     pub day: Day,
@@ -202,6 +254,9 @@ pub struct Occurrence {
     /// so restarting the app does not start it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_short: Option<AwakeCountdown>,
+    /// Set for a one-off lock. Missing from files written before they existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_off: Option<OneOff>,
 }
 
 impl Occurrence {
@@ -221,7 +276,36 @@ impl Occurrence {
             late: None,
             period: None,
             late_short: None,
+            one_off: None,
         }
+    }
+
+    /// A one-off lock set at `now`, locking `lead` ms later for `locked` ms.
+    pub fn one_off(
+        now: i64,
+        lead: i64,
+        locked: i64,
+        strict: bool,
+        settings: &LockSettings,
+        zone: &dyn Zone,
+    ) -> Self {
+        Occurrence {
+            rules: Rules::one_off(settings, locked, strict),
+            one_off: Some(OneOff { at: now + lead }),
+            ..Occurrence::new(zone.day_of(now), settings)
+        }
+    }
+
+    pub fn key(&self) -> Key {
+        match self.one_off {
+            Some(_) => Key::OneOff,
+            None => Key::Day(self.day),
+        }
+    }
+
+    /// For a one-off lock, how long it keeps the PC locked, in ms.
+    pub fn one_off_for(&self) -> Option<i64> {
+        self.one_off.map(|_| self.rules.locked)
     }
 
     /// Bring values from an edited or damaged file into their allowed ranges.
@@ -268,9 +352,10 @@ impl Occurrence {
     }
 
     pub fn lock_instant(&self, zone: &dyn Zone) -> i64 {
-        match self.fixed {
-            Some(f) => f.instant,
-            None => zone.instant(self.day, self.rules.day.time.0) + self.postponed,
+        match (self.fixed, self.one_off) {
+            (Some(f), _) => f.instant,
+            (None, Some(once)) => once.at + self.postponed,
+            (None, None) => zone.instant(self.day, self.rules.day.time.0) + self.postponed,
         }
     }
 

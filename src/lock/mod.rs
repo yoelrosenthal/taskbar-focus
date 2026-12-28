@@ -4,9 +4,9 @@
 //! session and the schedule, and returns what should happen. It never calls
 //! Windows, which is what makes the rules testable without locking a PC.
 //!
-//! One day's lock is an [`Occurrence`]. It is pending until its first lock
-//! attempt, then has a locked period, and is then done. Vocabulary is defined
-//! in `GLOSSARY.md`.
+//! One lock is an [`Occurrence`]: a day's end-of-day lock, or a one-off lock
+//! set by hand. It is pending until its first lock attempt, then has a locked
+//! period, and is then done. Vocabulary is defined in `GLOSSARY.md`.
 
 mod occurrence;
 pub mod settings;
@@ -16,7 +16,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use occurrence::{Moment, Zone};
+pub use occurrence::{Key, Moment, Zone, ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 pub use view::{Action, Card, CardKind, Glance, Status};
 
 use occurrence::{AwakeCountdown, Countdown, Fixed, Occurrence, Period, Rules};
@@ -59,6 +59,16 @@ impl Session {
     pub fn present(self) -> bool {
         self.connected && !self.locked()
     }
+}
+
+/// Why a one-off lock was not set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneOffRefusal {
+    /// The wait or the locked period is outside its range.
+    OutOfRange,
+    /// The one-off lock already set is past its cutoff, about to lock or in its
+    /// locked period, so it cannot be replaced.
+    AlreadySet,
 }
 
 /// Something the caller must do.
@@ -202,8 +212,56 @@ impl Engine {
         self.saved.occurrences.iter().any(Occurrence::active)
     }
 
+    /// The end-of-day lock of `day`.
     fn find(&self, day: Day) -> Option<&Occurrence> {
-        self.saved.occurrences.iter().find(|o| o.day == day)
+        self.saved
+            .occurrences
+            .iter()
+            .find(|o| o.day == day && o.one_off.is_none())
+    }
+
+    /// Set a one-off lock `lead` minutes from now that keeps the PC locked for
+    /// `locked` minutes. A one-off lock already set is replaced while it can
+    /// still be cancelled. One set inside its cutoff is past it from the start,
+    /// and its warning is not shown: the user has just decided.
+    pub fn lock_once(
+        &mut self,
+        lead: i64,
+        locked: i64,
+        strict: bool,
+        now: Moment,
+        zone: &dyn Zone,
+    ) -> Result<(), OneOffRefusal> {
+        let in_range = |v: i64, (low, high): (i64, i64)| (low..=high).contains(&v);
+        if !in_range(lead, ONE_OFF_LEAD) || !in_range(locked, ONE_OFF_LOCKED) {
+            return Err(OneOffRefusal::OutOfRange);
+        }
+        self.prepare(now, zone);
+        let replaceable = |o: &Occurrence| {
+            let open = o.fixed.is_none() && !o.warning_of_late_return();
+            o.pending() && (open || o.missed(now, zone))
+        };
+        let current = |o: &Occurrence| o.one_off.is_some() && (o.pending() || o.active());
+        let all = &mut self.saved.occurrences;
+        if all.iter().any(|o| current(o) && !replaceable(o)) {
+            return Err(OneOffRefusal::AlreadySet);
+        }
+        all.iter_mut()
+            .filter(|o| current(o))
+            .for_each(|o| o.cancelled = true);
+        let mut o = Occurrence::one_off(
+            now.wall,
+            lead * MINUTE,
+            locked * MINUTE,
+            strict,
+            &self.saved.accepted,
+            zone,
+        );
+        o.lock_dismissed = lead * MINUTE <= o.rules.warn_before_lock;
+        self.saved.occurrences.push(o);
+        self.dirty = true;
+        self.prepare(now, zone);
+        Ok(())
     }
 
     /// Create the occurrences near today, and fix those whose cutoff passed.
@@ -216,7 +274,7 @@ impl Engine {
                 self.dirty = true;
             }
         }
-        self.prune();
+        self.prune(now, zone);
 
         for o in self.saved.occurrences.iter_mut() {
             let passed = o.cutoff_instant(zone) <= now.wall;
@@ -227,9 +285,14 @@ impl Engine {
         }
     }
 
-    /// Forget the oldest occurrences beyond [`KEEP`].
-    fn prune(&mut self) {
+    /// Forget one-off locks that are over, and then the oldest occurrences
+    /// beyond [`KEEP`]. Nothing brings a one-off lock back, so it is kept only
+    /// while it may still lock, and never takes the place of a day's record.
+    fn prune(&mut self, now: Moment, zone: &dyn Zone) {
         let all = &mut self.saved.occurrences;
+        let before = all.len();
+        all.retain(|o| o.one_off.is_none() || o.active() || (o.pending() && !o.missed(now, zone)));
+        self.dirty |= all.len() != before;
         if all.len() <= KEEP {
             return;
         }
@@ -503,28 +566,42 @@ impl Engine {
     /// or cutoff is today, or whose cutoff warning has begun, and whose cutoff
     /// has not passed.
     fn adjustable(&self, now: Moment, zone: &dyn Zone) -> Option<usize> {
-        let today = zone.day_of(now.wall);
-        (0..self.saved.occurrences.len())
-            .filter(|&i| {
-                let o = &self.saved.occurrences[i];
-                let cutoff = o.cutoff_instant(zone);
-                o.pending()
-                    && o.fixed.is_none()
-                    && cutoff > now.wall
-                    && (o.day <= today
-                        || zone.day_of(cutoff) == today
-                        || cutoff - now.wall <= o.rules.warn_before_cutoff)
-            })
+        self.adjustables(now, zone)
             .min_by_key(|&i| self.saved.occurrences[i].lock_instant(zone))
     }
 
-    /// [`Self::adjustable`], only if it is the lock the user was shown.
-    fn adjustable_on(&self, day: Option<Day>, now: Moment, zone: &dyn Zone) -> Option<usize> {
-        self.adjustable(now, zone)
-            .filter(|&i| day.map_or(true, |d| d == self.saved.occurrences[i].day))
+    /// Every lock that can still be postponed or skipped, by the rule of
+    /// [`Self::adjustable`].
+    fn adjustables<'a>(
+        &'a self,
+        now: Moment,
+        zone: &'a dyn Zone,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let today = zone.day_of(now.wall);
+        (0..self.saved.occurrences.len()).filter(move |&i| {
+            let o = &self.saved.occurrences[i];
+            let cutoff = o.cutoff_instant(zone);
+            o.pending()
+                && o.fixed.is_none()
+                && cutoff > now.wall
+                && (o.day <= today
+                    || zone.day_of(cutoff) == today
+                    || cutoff - now.wall <= o.rules.warn_before_cutoff)
+        })
     }
 
-    /// Postpone the coming lock, or only `day`'s, by `minutes`, or by the
+    /// The lock `key` names, if it can still be postponed or skipped, or the
+    /// coming one when no lock is named.
+    fn adjustable_on(&self, key: Option<Key>, now: Moment, zone: &dyn Zone) -> Option<usize> {
+        match key {
+            None => self.adjustable(now, zone),
+            Some(key) => self
+                .adjustables(now, zone)
+                .find(|&i| self.saved.occurrences[i].key() == key),
+        }
+    }
+
+    /// Postpone the coming lock, or only the one `key` names, by `minutes`, or by the
     /// longest postponement when `None`. False when it is too late, no
     /// postponement is left, or `minutes` is not one of [`postpone_lengths`].
     ///
@@ -532,12 +609,12 @@ impl Engine {
     /// bring that warning back at once: the user has just decided.
     pub fn postpone(
         &mut self,
-        day: Option<Day>,
+        key: Option<Key>,
         minutes: Option<i64>,
         now: Moment,
         zone: &dyn Zone,
     ) -> bool {
-        let Some(i) = self.adjustable_on(day, now, zone) else {
+        let Some(i) = self.adjustable_on(key, now, zone) else {
             return false;
         };
         let o = &mut self.saved.occurrences[i];
@@ -557,9 +634,10 @@ impl Engine {
         true
     }
 
-    /// Skip `day`'s lock before its cutoff.
-    pub fn skip(&mut self, day: Option<Day>, now: Moment, zone: &dyn Zone) -> bool {
-        let Some(i) = self.adjustable_on(day, now, zone) else {
+    /// Skip the lock `key` names, or the coming one, before its cutoff. For a
+    /// one-off lock this cancels it.
+    pub fn skip(&mut self, key: Option<Key>, now: Moment, zone: &dyn Zone) -> bool {
+        let Some(i) = self.adjustable_on(key, now, zone) else {
             return false;
         };
         self.saved.occurrences[i].skipped = true;
@@ -599,7 +677,7 @@ impl Engine {
 }
 
 /// Apply changed settings to one occurrence. Returns true when a change does
-/// not apply to it.
+/// not apply to it. A one-off lock keeps the rules it was set with.
 fn revise(
     o: &mut Occurrence,
     old: &LockSettings,
@@ -607,6 +685,9 @@ fn revise(
     now: Moment,
     zone: &dyn Zone,
 ) -> bool {
+    if o.one_off.is_some() {
+        return false;
+    }
     let (was, is) = (old.day(weekday(o.day)), new.day(weekday(o.day)));
     let wanted = Rules::from(new, o.day);
     let today = zone.day_of(now.wall);

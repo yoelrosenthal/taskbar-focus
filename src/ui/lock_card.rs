@@ -77,7 +77,17 @@ impl Content {
                 format!("PC locks at {at}"),
                 "The cutoff has passed, so it can no longer be postponed or skipped.".into(),
             ),
-            CardKind::Upcoming => ("PC locks soon".into(), format!("It locks at {at}.")),
+            CardKind::Upcoming => match card.one_off_for {
+                Some(locked) => (
+                    format!("PC locks at {at}"),
+                    format!(
+                        "It stays locked for {} min, until {}. It can no longer be cancelled.",
+                        locked / 60_000,
+                        format_when(card.at + locked, now)
+                    ),
+                ),
+                None => ("PC locks soon".into(), format!("It locks at {at}.")),
+            },
             CardKind::Late => (
                 format!("PC locks in {seconds} s"),
                 format!("The lock was due at {at}."),

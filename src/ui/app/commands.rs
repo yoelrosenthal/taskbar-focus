@@ -127,6 +127,15 @@ impl App {
                 let reply = self.skip_lock_from_cli(quiet);
                 self.lock_saved(reply)
             }
+            Command::LockIn {
+                lead,
+                locked,
+                strict,
+            } => {
+                let events = self.orch.lock_once(*lead, *locked, *strict);
+                let reply = self.finish(events, quiet, |app| app.lock_line());
+                self.lock_saved(reply)
+            }
             Command::EndLockedPeriod => {
                 let reply = self.end_period_from_cli(quiet);
                 self.lock_saved(reply)
@@ -354,17 +363,36 @@ impl App {
                 cutoff,
                 left,
                 strict,
+                one_off_for,
                 ..
             } => format!(
-                "locks at {}, cutoff {}, {left} postponement{} left{}",
+                "{}locks at {}{}, cutoff {}, {left} postponement{} left{}",
+                if one_off_for.is_some() {
+                    "one-off, "
+                } else {
+                    ""
+                },
                 when(lock),
+                for_minutes(one_off_for),
                 when(cutoff),
                 if left == 1 { "" } else { "s" },
                 if strict { ", strict" } else { "" }
             ),
-            Status::CutoffPassed { lock } => {
-                format!("locks at {}, the cutoff has passed", when(lock))
-            }
+            Status::CutoffPassed {
+                lock,
+                strict,
+                one_off_for,
+            } => format!(
+                "{}locks at {}{}, the cutoff has passed{}",
+                if one_off_for.is_some() {
+                    "one-off, "
+                } else {
+                    ""
+                },
+                when(lock),
+                for_minutes(one_off_for),
+                if strict { ", strict" } else { "" }
+            ),
             Status::Next { lock } => format!("next at {}", when(lock)),
             Status::Skipped { next: Some(next) } => {
                 format!("skipped today, next at {}", when(next))
@@ -429,15 +457,23 @@ impl App {
                 cutoff,
                 left,
                 strict,
+                one_off_for,
                 ..
             } => format!(
-                "{{\"status\":\"open\",\"at\":{},\"cutoff\":{},\"postponements_left\":{left},\"strict\":{strict}}}",
+                "{{\"status\":\"open\",\"at\":{},\"cutoff\":{},\"postponements_left\":{left},\"strict\":{strict},\"one_off_minutes\":{}}}",
                 at(lock),
-                at(cutoff)
+                at(cutoff),
+                json_minutes(one_off_for)
             ),
-            Status::CutoffPassed { lock } => {
-                format!("{{\"status\":\"cutoff_passed\",\"at\":{}}}", at(lock))
-            }
+            Status::CutoffPassed {
+                lock,
+                strict,
+                one_off_for,
+            } => format!(
+                "{{\"status\":\"cutoff_passed\",\"at\":{},\"strict\":{strict},\"one_off_minutes\":{}}}",
+                at(lock),
+                json_minutes(one_off_for)
+            ),
             Status::Next { lock } => format!("{{\"status\":\"next\",\"at\":{}}}", at(lock)),
             Status::Skipped { next } => format!(
                 "{{\"status\":\"skipped\",\"next\":{}}}",
@@ -446,7 +482,7 @@ impl App {
             Status::Late { can_skip } => {
                 format!("{{\"status\":\"late\",\"can_skip\":{can_skip}}}")
             }
-            Status::LockedUntil { end, can_end } => format!(
+            Status::LockedUntil { end, can_end, .. } => format!(
                 "{{\"status\":\"locked\",\"until\":{},\"can_end\":{can_end}}}",
                 at(end)
             ),
@@ -477,4 +513,14 @@ fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// ", for 15 min" after a one-off lock's time, nothing for an end-of-day lock.
+fn for_minutes(one_off_for: Option<i64>) -> String {
+    one_off_for.map_or(String::new(), |ms| format!(", for {} min", ms / 60_000))
+}
+
+/// A one-off lock's length in minutes as JSON, `null` for an end-of-day lock.
+fn json_minutes(one_off_for: Option<i64>) -> String {
+    one_off_for.map_or("null".into(), |ms| (ms / 60_000).to_string())
 }
