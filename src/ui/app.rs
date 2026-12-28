@@ -733,6 +733,7 @@ impl App {
         };
         let mut buttons = Vec::new();
         let mut split = None;
+        let mut icon = "";
         let (title, detail, timeline, urgent) = match self.orch.lock_status() {
             Status::Open {
                 key,
@@ -788,6 +789,7 @@ impl App {
                 };
                 let locked = what.locked().unwrap_or(schedule_locked);
                 let title = locks_at(&what, lock);
+                icon = what.glyph();
                 let timeline = ahead(Some(cutoff), lock, locked);
                 (title, detail, Some(timeline), cutoff_soon)
             }
@@ -806,6 +808,7 @@ impl App {
                     Kind::EndOfDay => format!("In {}. The cutoff has passed.", span(lock - now)),
                 };
                 let locked = what.locked().unwrap_or(schedule_locked);
+                icon = what.glyph();
                 (
                     locks_at(&what, lock),
                     vec![detail],
@@ -884,6 +887,7 @@ impl App {
         }
         let content = Content {
             title,
+            icon,
             detail,
             timeline,
             buttons,
@@ -1094,14 +1098,14 @@ impl App {
     }
 
     /// Changing when or how a strict daily lock locks is confirmed first, like
-    /// skipping it. A new lock, or a new name or emoji, needs no answer.
+    /// skipping it. A new lock, or a new name or icon, needs no answer.
     fn confirm_daily_change(&mut self, lock: &crate::lock::settings::DailyLock) -> bool {
         let Some(was) = self.orch.config.lock.daily_lock(lock.id) else {
             return true;
         };
         let same_rules = crate::lock::settings::DailyLock {
             name: was.name.clone(),
-            emoji: was.emoji.clone(),
+            icon: was.icon.clone(),
             ..lock.clone()
         } == *was;
         if !was.strict || !was.days.any() || same_rules {
@@ -2219,6 +2223,7 @@ fn today_row(
     let open = matches!(line.state, LineState::Next | LineState::Later);
     crate::ui::lock_hover::TodayRow {
         time: crate::os::localtime::format_instant(line.at),
+        icon: line.what.glyph(),
         name,
         state: state.into(),
         now: matches!(line.state, LineState::Next | LineState::Locked),

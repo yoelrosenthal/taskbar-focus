@@ -125,8 +125,8 @@ the one already set, until 5 minutes before it.
 A daily lock locks the PC at the same time on the days you pick, such as lunch
 at 12:30 on weekdays, besides the end-of-day lock. To add one, choose **Lock
 in...** in the tray menu and switch the panel to **Every day**. Give it a name
-and, if you like, an emoji, from the box left of the name or with **Win + .**,
-set the time with **−** and **+** (5 minutes a
+and, if you like, an icon: press the box left of the name and pick one, or type to
+search, such as "lunch" or "walk". Then set the time with **−** and **+** (5 minutes a
 press, an hour with Shift) or a quick pick, choose the days, how long it stays
 locked, from 1 minute to 2 hours, and whether it is **Strict**, then press
 **Add to schedule**. There is room for six.

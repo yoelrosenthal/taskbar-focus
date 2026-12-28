@@ -757,7 +757,7 @@ fn revise(
     if let Some(daily) = o.daily.as_mut() {
         if let Some(d) = new.daily_lock(daily.id) {
             daily.name = d.name.clone();
-            daily.emoji = d.emoji.clone();
+            daily.icon = d.icon.clone();
         }
     }
     let ((was, _), (is, wanted)) = (plan(o, old), plan(o, new));

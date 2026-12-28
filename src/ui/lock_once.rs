@@ -1,23 +1,24 @@
 //! The panel that sets a one-off lock: when the PC locks, how long it stays
 //! locked, and whether the lock is strict. Its "Every day" side adds a daily
 //! lock to the schedule instead, or changes or deletes one: its name and
-//! emoji, the time it locks, the weekdays it locks on, how long it keeps the PC
+//! icon, the time it locks, the weekdays it locks on, how long it keeps the PC
 //! locked and whether it is strict.
 //!
 //! Drawn like the other cards and run like [`crate::ui::confirm`]: [`ask`]
 //! keeps a nested message loop until the panel is answered, so the caller must
 //! ignore other lock commands until it returns.
 //!
-//! A daily lock's emoji is picked from a short list by the box beside its
-//! name, and an emoji typed in the name, such as from Windows' emoji panel,
-//! goes there instead.
+//! A daily lock's icon is picked in a searchable grid that opens over the panel
+//! from the box beside its name. The name and the search are ordinary Windows
+//! text boxes, so pasting, selecting and undoing work in them as everywhere.
 //!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
 //! length by one minute (five with Shift), Space switches Strict, Enter sets
 //! the lock and Escape closes the panel. On the "Every day" side Tab also
-//! reaches the name, typed straight into its box, and the time, which the
-//! arrow keys, the mouse wheel and its buttons move by five minutes, or an
-//! hour with Shift.
+//! reaches the icon, whose picker Space or Down opens, the name, and the time,
+//! which the arrow keys, the mouse wheel and its buttons move by five minutes,
+//! or an hour with Shift. In the picker, typing searches, the arrow keys move
+//! between the icons, Enter takes one and Escape closes the picker alone.
 
 use std::sync::Once;
 
@@ -28,14 +29,15 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, WC_EDITW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{is_emoji_part, is_keycap_key, EMOJI_MAX};
+use crate::icons::{self, Icon};
 use crate::lock::settings::{
     ClockTime, DailyLock, Days, DAILY_LOCKED, DAILY_LOCK_NAME_MAX, MAX_DAILY_LOCKS,
 };
@@ -79,7 +81,7 @@ fn new_daily() -> DailyLock {
     DailyLock {
         id: 0,
         name: String::new(),
-        emoji: String::new(),
+        icon: String::new(),
         time: ClockTime(12 * 60 + 30),
         days: Days(0x1F),
         locked_minutes: 30,
@@ -118,68 +120,64 @@ pub enum Action {
     DeleteDaily(u64),
 }
 
-/// A daily lock's name and emoji as they are typed.
-struct Naming {
-    text: String,
-    emoji: String,
-    /// The first half of a character typed in two halves, as an emoji is.
-    high: Option<u16>,
-    /// Whether the last character typed went into the emoji, so the next
-    /// part of the same emoji joins it rather than replacing it.
-    in_emoji: bool,
+/// The icon picker, open under the icon box.
+struct Picker {
+    /// The icons the search finds.
+    found: Vec<&'static Icon>,
+    /// The one among them that Enter takes.
+    at: usize,
+    /// The first row of the grid in view.
+    top_row: usize,
 }
 
-impl Naming {
-    fn new(text: &str, emoji: &str) -> Self {
-        Naming {
-            text: text.to_string(),
-            emoji: emoji.to_string(),
-            high: None,
-            in_emoji: false,
+impl Picker {
+    /// The icons `typed` finds, at the one called `current` when it is there.
+    fn new(typed: &str, current: &str) -> Self {
+        let found = icons::search(typed);
+        let at = found.iter().position(|i| i.name == current).unwrap_or(0);
+        let mut picker = Picker {
+            found,
+            at,
+            top_row: 0,
+        };
+        picker.reveal();
+        picker
+    }
+
+    fn rows(&self) -> usize {
+        self.found.len().div_ceil(GRID_COLUMNS)
+    }
+
+    /// Move by `by` icons, staying put rather than leaving the grid.
+    fn step(&mut self, by: isize) {
+        let to = self.at as isize + by;
+        if (0..self.found.len() as isize).contains(&to) {
+            self.at = to as usize;
+            self.reveal();
         }
     }
 
-    /// Take one typed UTF-16 unit, returning whether anything changed.
-    /// Backspace in an empty name clears the emoji.
-    fn type_unit(&mut self, unit: u32) -> bool {
-        let code = match (self.high.take(), unit) {
-            (_, 0xD800..=0xDBFF) => {
-                self.high = Some(unit as u16);
-                return false;
-            }
-            (Some(high), 0xDC00..=0xDFFF) => {
-                0x10000 + ((u32::from(high) - 0xD800) << 10) + (unit - 0xDC00)
-            }
-            (_, code) => code,
-        };
-        match char::from_u32(code) {
-            Some('\u{8}') => {
-                self.in_emoji = false;
-                if self.text.pop().is_none() {
-                    self.emoji.clear();
-                }
-            }
-            Some(ch) if is_emoji_part(ch) => {
-                if !self.in_emoji {
-                    self.emoji.clear();
-                    let keycap =
-                        matches!(ch, '\u{FE0F}' | '\u{20E3}') && self.text.ends_with(is_keycap_key);
-                    if keycap {
-                        self.emoji.extend(self.text.pop());
-                    }
-                }
-                if self.emoji.chars().count() < EMOJI_MAX {
-                    self.emoji.push(ch);
-                }
-                self.in_emoji = true;
-            }
-            Some(ch) if !ch.is_control() && self.text.chars().count() < DAILY_LOCK_NAME_MAX => {
-                self.text.push(ch);
-                self.in_emoji = false;
-            }
-            _ => return false,
-        }
-        true
+    /// Scroll by `rows`, as far as the grid goes.
+    fn scroll(&mut self, rows: isize) {
+        let last = self.rows().saturating_sub(GRID_ROWS);
+        self.top_row = self.top_row.saturating_add_signed(rows).min(last);
+    }
+
+    /// Scroll until the icon at `at` is in view.
+    fn reveal(&mut self) {
+        let row = self.at / GRID_COLUMNS;
+        self.top_row = self.top_row.clamp((row + 1).saturating_sub(GRID_ROWS), row);
+    }
+
+    /// The icons in view, each with its place among those found and its square.
+    fn in_view(&self) -> impl Iterator<Item = (usize, &'static Icon, RECT)> + '_ {
+        let first = self.top_row * GRID_COLUMNS;
+        self.found
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(GRID_COLUMNS * GRID_ROWS)
+            .map(move |(i, icon)| (i, *icon, cell_rect(i - first)))
     }
 }
 
@@ -189,6 +187,8 @@ enum Field {
     Lead,
     Locked,
     Strict,
+    /// A daily lock's icon.
+    Icon,
     /// A daily lock's name.
     Name,
     /// A daily lock's time.
@@ -207,14 +207,20 @@ enum Target {
     Strict,
     Cancel,
     Set,
-    /// The emoji box beside a daily lock's name.
-    Emoji,
+    /// The icon box beside a daily lock's name.
+    Icon,
+    /// The icon in the picker with this place among those found.
+    Cell(usize),
+    /// "Remove icon" in the picker.
+    RemoveIcon,
+    /// The rest of the picker, where a click does nothing.
+    PickerBack,
+    /// Anywhere outside the open picker, where a click closes it.
+    PickerAway,
     /// "Just once" when false, "Every day" when true.
     Side(bool),
     /// The weekday, Monday as 0, on the "Every day" side.
     Day(usize),
-    /// A daily lock's name box.
-    NameBox,
     Delete,
 }
 
@@ -224,10 +230,14 @@ struct State {
     pressed: Option<Target>,
     /// The "Every day" side is shown.
     every_day: bool,
-    /// The daily lock that side shows. Its name and emoji are in
-    /// `daily_name` while the panel is open.
+    /// The daily lock that side shows. Its name is in
+    /// `name_box` while the panel is open.
     daily: DailyLock,
-    daily_name: Naming,
+    name_box: HWND,
+    search_box: HWND,
+    /// What the text boxes are filled with.
+    box_brush: HBRUSH,
+    picker: Option<Picker>,
     /// As many daily locks as allowed exist, so no other can be added.
     daily_full: bool,
     /// The weekday the keyboard is on while the weekdays have focus, Monday 0.
@@ -236,14 +246,8 @@ struct State {
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
-    font_picker: HFONT,
-    /// Whether the panel holds the thread's caret, which it keeps, unseen, at
-    /// the name being typed so that Windows' emoji panel opens beside it.
-    caret: bool,
-    /// One of the panel's menus is open, per [`track_menu`].
-    in_menu: bool,
-    /// A lock came due while a menu was open, so the panel closes once it
-    /// has.
+    /// A lock came due while a text box's menu was open, so the panel closes
+    /// once it has.
     cancel_pending: bool,
     answer: *mut Option<Action>,
     finished: *mut bool,
@@ -270,7 +274,7 @@ impl State {
                 self.day_cursor = minutes.rem_euclid(7) as usize;
                 return;
             }
-            Field::Strict | Field::Name => return,
+            Field::Strict | Field::Name | Field::Icon => return,
         };
         *value = minutes.clamp(low, high);
     }
@@ -282,7 +286,7 @@ impl State {
             Field::Locked => self.choice.locked,
             Field::Time => i64::from(self.daily.time.0),
             Field::Days => self.day_cursor as i64,
-            Field::Strict | Field::Name => 0,
+            Field::Strict | Field::Name | Field::Icon => 0,
         }
     }
 
@@ -319,14 +323,14 @@ impl State {
     /// The daily lock as the panel shows it. One left unnamed is called after
     /// its time.
     fn daily_lock(&self) -> DailyLock {
-        let typed = self.daily_name.text.trim();
+        let typed = unsafe { text_of(self.name_box) };
+        let typed = typed.trim();
         let name = match typed.is_empty() {
             true => format!("{} lock", format_time(self.daily.time)),
             false => typed.to_string(),
         };
         DailyLock {
             name,
-            emoji: self.daily_name.emoji.clone(),
             ..self.daily.clone()
         }
     }
@@ -335,6 +339,7 @@ impl State {
     fn tab_order(&self) -> &'static [Field] {
         match self.every_day {
             true => &[
+                Field::Icon,
                 Field::Name,
                 Field::Time,
                 Field::Days,
@@ -383,6 +388,8 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 const BG: (u8, u8, u8) = (0x22, 0x20, 0x1E);
 const RAISED: (u8, u8, u8) = (0x38, 0x34, 0x31);
+/// The icon picker, a little above the panel.
+const LIFTED: (u8, u8, u8) = (0x2C, 0x29, 0x27);
 const SUNKEN: (u8, u8, u8) = (0x16, 0x14, 0x13);
 const EDGE: (u8, u8, u8) = (0x4A, 0x45, 0x41);
 const INK: (u8, u8, u8) = (0xF7, 0xF5, 0xF2);
@@ -398,7 +405,6 @@ fn c(v: (u8, u8, u8)) -> COLORREF {
 /// Top of the row holding a field's label and its stepper or switch.
 fn row_top(field: Field) -> i32 {
     match (EVERY_DAY.get(), field) {
-        (true, Field::Name) => NAME_TOP,
         (true, Field::Time) => 132,
         (true, Field::Locked) => 262,
         (true, _) => 346,
@@ -462,14 +468,49 @@ unsafe fn relayout(hwnd: HWND, st: &State) {
     );
 }
 
-/// The box that picks a daily lock's emoji, before its name.
-fn emoji_rect() -> RECT {
+/// The box that shows a daily lock's icon and opens the picker, before its
+/// name.
+fn icon_rect() -> RECT {
     rect(PAD, NAME_TOP, PAD + 40, NAME_TOP + ROW_H)
 }
 
 /// The box a daily lock's name is typed into.
 fn name_box_rect() -> RECT {
     rect(PAD + 48, NAME_TOP, W - PAD, NAME_TOP + ROW_H)
+}
+
+/// Icons across the picker's grid, and rows of them in view.
+const GRID_COLUMNS: usize = 8;
+const GRID_ROWS: usize = 5;
+/// Side of an icon's square in the picker.
+const CELL: i32 = 44;
+const GRID_LEFT: i32 = PAD + 12;
+const GRID_TOP: i32 = PICKER_TOP + 54;
+const PICKER_TOP: i32 = NAME_TOP + ROW_H + 6;
+
+fn picker_rect() -> RECT {
+    rect(PAD, PICKER_TOP, W - PAD, remove_rect().bottom + 12)
+}
+
+fn search_rect() -> RECT {
+    rect(
+        PAD + 12,
+        PICKER_TOP + 12,
+        W - PAD - 12,
+        PICKER_TOP + 12 + ROW_H,
+    )
+}
+
+/// The square at `place` in the part of the grid in view.
+fn cell_rect(place: usize) -> RECT {
+    let left = GRID_LEFT + (place % GRID_COLUMNS) as i32 * CELL;
+    let top = GRID_TOP + (place / GRID_COLUMNS) as i32 * CELL;
+    rect(left, top, left + CELL, top + CELL)
+}
+
+fn remove_rect() -> RECT {
+    let top = GRID_TOP + GRID_ROWS as i32 * CELL + 10;
+    rect(W - PAD - 12 - 104, top, W - PAD - 12, top + 28)
 }
 
 const ROW_H: i32 = 32;
@@ -540,6 +581,15 @@ fn hit(rc: RECT, x: i32, y: i32) -> bool {
 }
 
 fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
+    if let Some(picker) = &st.picker {
+        let cell = picker.in_view().find(|(_, _, rc)| hit(*rc, x, y));
+        return Some(match cell {
+            Some((i, _, _)) => Target::Cell(i),
+            None if !st.daily.icon.is_empty() && hit(remove_rect(), x, y) => Target::RemoveIcon,
+            None if hit(picker_rect(), x, y) => Target::PickerBack,
+            None => Target::PickerAway,
+        });
+    }
     if !EDITING.get() {
         for side in [false, true] {
             if hit(side_rect(side), x, y) {
@@ -548,11 +598,8 @@ fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
         }
     }
     if st.every_day {
-        if hit(emoji_rect(), x, y) {
-            return Some(Target::Emoji);
-        }
-        if hit(name_box_rect(), x, y) {
-            return Some(Target::NameBox);
+        if hit(icon_rect(), x, y) {
+            return Some(Target::Icon);
         }
         if let Some(day) = (0..7).find(|&d| hit(day_rect(d), x, y)) {
             return Some(Target::Day(day));
@@ -640,8 +687,8 @@ thread_local! {
 
 /// Close the panel without setting a lock, as a lock that is due does.
 ///
-/// While one of the panel's menus is open, the panel closes once the menu
-/// has, in [`track_menu`], since the menu's code still holds its state.
+/// While a text box's right-click menu is open, the panel closes once the menu
+/// has, in [`run`], since the menu's code still uses the box.
 pub fn cancel() {
     let open = OPEN.get();
     if open.is_invalid() {
@@ -649,7 +696,7 @@ pub fn cancel() {
     }
     unsafe {
         let ptr = GetWindowLongPtrW(open, GWLP_USERDATA) as *mut State;
-        if !ptr.is_null() && (*ptr).in_menu {
+        if !ptr.is_null() && menu_open() {
             (*ptr).cancel_pending = true;
             let _ = EndMenu();
             return;
@@ -701,7 +748,7 @@ unsafe fn run(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             wide(CLASS).as_pcwstr(),
             wide("Lock the PC").as_pcwstr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
             x,
             y,
             W,
@@ -719,6 +766,17 @@ unsafe fn run(
             &pref as *const _ as *const _,
             std::mem::size_of_val(&pref) as u32,
         );
+        let font_body = make_font(15, FW_NORMAL.0 as i32);
+        let inside = |rc: RECT, left: i32| rect(rc.left + left, rc.top, rc.right - 8, rc.bottom);
+        let name_box = text_box(
+            hwnd,
+            inside(name_box_rect(), 10),
+            font_body,
+            "Name, e.g. Lunch",
+        );
+        let search_box = text_box(hwnd, inside(search_rect(), 34), font_body, "Search icons");
+        let _ = SetWindowTextW(name_box, wide(&daily.name).as_pcwstr());
+        SendMessageW(name_box, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         let st = Box::new(State {
             choice: Choice {
                 lead: start.lead.clamp(ONE_OFF_LEAD.0, ONE_OFF_LEAD.1),
@@ -728,24 +786,26 @@ unsafe fn run(
             focus: if every_day { Field::Name } else { Field::Lead },
             pressed: None,
             every_day,
-            daily_name: Naming::new(&daily.name, &daily.emoji),
+            name_box,
+            search_box,
+            box_brush: CreateSolidBrush(c(SUNKEN)),
+            picker: None,
             daily,
             daily_full: daily_count >= MAX_DAILY_LOCKS,
             day_cursor: 0,
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(24, FW_SEMIBOLD.0 as i32),
-            font_body: make_font(15, FW_NORMAL.0 as i32),
+            font_body,
             font_small: make_font(13, FW_NORMAL.0 as i32),
-            font_picker: make_font(PICKER_EMOJI, FW_NORMAL.0 as i32),
-            caret: false,
-            in_menu: false,
             cancel_pending: false,
             answer: out,
             finished: &mut finished,
         });
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        let st = Box::into_raw(st);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as isize);
         SetTimer(Some(hwnd), TIMER_REFRESH, REFRESH_MS, None);
         let _ = SetForegroundWindow(hwnd);
+        sync_boxes(hwnd, &*st);
         OPEN.set(hwnd);
         let mut msg = MSG::default();
         loop {
@@ -757,9 +817,14 @@ unsafe fn run(
                 -1 => break,
                 _ => {}
             }
+            redirect_key(&*st, hwnd, &mut msg);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if finished || !IsWindow(Some(hwnd)).as_bool() {
+                break;
+            }
+            if (*st).cancel_pending {
+                let _ = DestroyWindow(hwnd);
                 break;
             }
         }
@@ -856,6 +921,8 @@ unsafe fn fill_round_on(
     fluent::round_rect(hdc, rc, behind, fill, edge, round);
 }
 
+/// Draw `s` in `rc`. An empty one is skipped, since Windows reads the text even
+/// when told it has no characters.
 unsafe fn text(
     hdc: HDC,
     s: &str,
@@ -864,6 +931,9 @@ unsafe fn text(
     color: COLORREF,
     flags: DRAW_TEXT_FORMAT,
 ) {
+    if s.is_empty() {
+        return;
+    }
     let old = SelectObject(hdc, font.into());
     SetTextColor(hdc, color);
     let mut wide: Vec<u16> = s.encode_utf16().collect();
@@ -963,49 +1033,24 @@ unsafe fn paint_sides(hdc: HDC, st: &State) {
 
 /// The name, time and weekdays of the "Every day" side.
 unsafe fn paint_daily(hdc: HDC, st: &State) {
-    let naming = &st.daily_name;
-    let emoji_fill = match st.pressed == Some(Target::Emoji) {
+    let icon_fill = match st.pressed == Some(Target::Icon) {
         true => c(EDGE),
         false => c(RAISED),
     };
-    fill_round(hdc, emoji_rect(), emoji_fill, emoji_fill, 8);
-    match naming.emoji.is_empty() {
-        true => text(
-            hdc,
-            "\u{263A}+",
-            emoji_rect(),
-            st.font_body,
-            c(FAINT),
-            CENTRED,
-        ),
-        false => text(
-            hdc,
-            &naming.emoji,
-            emoji_rect(),
-            st.font_title,
-            c(INK),
-            CENTRED,
-        ),
+    let icon_edge = match st.focus == Field::Icon {
+        true => c(FOCUS),
+        false => icon_fill,
+    };
+    fill_round(hdc, icon_rect(), icon_fill, icon_edge, 8);
+    match icons::glyph(&st.daily.icon) {
+        "" => fluent::paint_glyph(hdc, icon_rect(), "\u{E710}", 14, c(DIM)),
+        glyph => fluent::paint_glyph(hdc, icon_rect(), glyph, 22, c(INK)),
     }
-    let field = name_box_rect();
-    let focused = st.focus == Field::Name;
-    let edge = if focused { c(FOCUS) } else { c(EDGE) };
-    fill_round(hdc, field, c(SUNKEN), edge, 8);
-    let inner = rect(field.left + 10, field.top, field.right - 8, field.bottom);
-    let caret = if focused { "|" } else { "" };
-    match naming.text.is_empty() {
-        true => {
-            text(hdc, caret, inner, st.font_body, c(INK), ONE_LINE);
-            let hint = rect(inner.left + 6, inner.top, inner.right, inner.bottom);
-            let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0);
-            text(hdc, "Name, e.g. Lunch", hint, st.font_body, c(FAINT), flags);
-        }
-        false => {
-            let typed = format!("{}{caret}", naming.text);
-            let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_PATH_ELLIPSIS.0);
-            text(hdc, &typed, inner, st.font_body, c(INK), flags);
-        }
-    }
+    let edge = match st.focus == Field::Name {
+        true => c(FOCUS),
+        false => c(EDGE),
+    };
+    fill_round(hdc, name_box_rect(), c(SUNKEN), edge, 8);
     paint_stepper(hdc, st, Field::Time, "Lock at");
     text(
         hdc,
@@ -1030,127 +1075,204 @@ unsafe fn paint_daily(hdc: HDC, st: &State) {
     }
 }
 
-/// The emoji offered for a daily lock, for rest, meals, movement and sleep.
-const EMOJI_CHOICES: [&str; 10] = [
-    "\u{2615}",
-    "\u{1F37D}",
-    "\u{1F440}",
-    "\u{1F9D8}",
-    "\u{1F6B6}",
-    "\u{1F3C3}",
-    "\u{1F4A7}",
-    "\u{1F4DA}",
-    "\u{1F634}",
-    "\u{1F319}",
-];
-
-/// Side of a square in the emoji picker, and the size its emoji are drawn at.
-const PICKER_CELL: u32 = 40;
-const PICKER_EMOJI: i32 = 22;
-
-/// The emoji picker under the emoji box: the short list as a grid of two
-/// rows, drawn large by [`draw_picker_item`], then "No emoji" and a reminder
-/// that Windows' emoji panel types any other. Returns whether the panel is
-/// still open, per [`track_menu`].
-unsafe fn emoji_menu(hwnd: HWND, st: &mut State) -> bool {
-    const NONE: usize = 100;
-    const PER_COLUMN: usize = 2;
-    let Ok(menu) = CreatePopupMenu() else {
-        return true;
-    };
-    for i in 0..EMOJI_CHOICES.len() {
-        let flags = match i > 0 && i % PER_COLUMN == 0 {
-            true => MF_OWNERDRAW | MF_MENUBARBREAK,
-            false => MF_OWNERDRAW,
+/// The icon picker, over the panel below the icon box: a search box, the grid
+/// of icons, then the name of the one Enter takes and "Remove icon".
+unsafe fn paint_picker(hdc: HDC, st: &State, picker: &Picker) {
+    fill_round(hdc, picker_rect(), c(LIFTED), c(EDGE), 12);
+    let search = search_rect();
+    fill_round_on(hdc, search, c(LIFTED), c(SUNKEN), c(FOCUS), 8);
+    let lens = rect(search.left + 8, search.top, search.left + 28, search.bottom);
+    fluent::paint_glyph(hdc, lens, "\u{E721}", 14, c(DIM));
+    for (i, icon, cell) in picker.in_view() {
+        let chosen = icon.name == st.daily.icon;
+        let back = match (chosen, i == picker.at) {
+            (true, _) => c(INK),
+            (false, true) => c(EDGE),
+            (false, false) => c(LIFTED),
         };
-        let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(i as *const u16));
+        let ring = if i == picker.at { c(FOCUS) } else { back };
+        let inner = rect(cell.left + 2, cell.top + 2, cell.right - 2, cell.bottom - 2);
+        fill_round_on(hdc, inner, c(LIFTED), back, ring, 8);
+        let ink = if chosen { c(BG) } else { c(INK) };
+        fluent::paint_glyph(hdc, cell, icon.glyph, 22, ink);
     }
-    let words = [
-        ("No emoji", MF_STRING | MF_MENUBARBREAK),
-        ("Any other: Win + .", MF_GRAYED),
-    ];
-    for (i, (label, flags)) in words.into_iter().enumerate() {
-        let _ = AppendMenuW(menu, flags, NONE + i, wide(label).as_pcwstr());
+    if picker.rows() > GRID_ROWS {
+        let track = GRID_ROWS as i32 * CELL - 8;
+        let rows = picker.rows() as i32;
+        let top = GRID_TOP + 4 + track * picker.top_row as i32 / rows;
+        let bar = rect(
+            W - PAD - 14,
+            top,
+            W - PAD - 10,
+            top + track * GRID_ROWS as i32 / rows,
+        );
+        fill_round_on(hdc, bar, c(LIFTED), c(FAINT), c(FAINT), 4);
     }
-    let slot = emoji_rect();
-    let mut pt = POINT {
-        x: slot.left,
-        y: slot.bottom + 4,
-    };
-    let _ = ClientToScreen(hwnd, &mut pt);
-    let Some(chosen) = track_menu(hwnd, st, menu, TPM_RETURNCMD, pt) else {
-        return false;
-    };
-    let naming = &mut st.daily_name;
-    match chosen {
-        n if (1..=EMOJI_CHOICES.len()).contains(&n) => {
-            naming.emoji = EMOJI_CHOICES[n - 1].to_string()
-        }
-        NONE => naming.emoji.clear(),
-        _ => return true,
+    let foot = remove_rect();
+    let shown = picker.found.get(picker.at).map_or("", |i| i.name);
+    let label = rect(GRID_LEFT + 4, foot.top, foot.left - 8, foot.bottom);
+    text(
+        hdc,
+        &capitalised(shown),
+        label,
+        st.font_small,
+        c(DIM),
+        ONE_LINE,
+    );
+    if picker.found.is_empty() {
+        let grid = rect(PAD, GRID_TOP, W - PAD, GRID_TOP + 2 * CELL);
+        text(hdc, "No icon found", grid, st.font_body, c(DIM), CENTRED);
     }
-    naming.in_emoji = false;
-    true
+    if !st.daily.icon.is_empty() {
+        let fill = match st.pressed == Some(Target::RemoveIcon) {
+            true => c(EDGE),
+            false => c(RAISED),
+        };
+        fill_round_on(hdc, foot, c(LIFTED), fill, fill, 8);
+        text(hdc, "Remove icon", foot, st.font_small, c(INK), CENTRED);
+    }
 }
 
-/// Draw one square of the emoji picker, as Windows asks for each.
-unsafe fn draw_picker_item(st: &State, item: &DRAWITEMSTRUCT) {
-    let Some(emoji) = EMOJI_CHOICES.get(item.itemData) else {
+/// `name` with a capital first letter.
+fn capitalised(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A text box on the panel, with no frame of its own since the panel draws it.
+/// `hint` shows while it is empty.
+unsafe fn text_box(hwnd: HWND, rc: RECT, font: HFONT, hint: &str) -> HWND {
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        WC_EDITW,
+        PCWSTR::null(),
+        WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        rc.left,
+        rc.top + 6,
+        rc.right - rc.left,
+        20,
+        Some(hwnd),
+        None,
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    let send = |msg: u32, w: usize, l: isize| {
+        SendMessageW(edit, msg, Some(WPARAM(w)), Some(LPARAM(l)));
+    };
+    send(WM_SETFONT, font.0 as usize, 0);
+    send(EM_SETLIMITTEXT, DAILY_LOCK_NAME_MAX, 0);
+    send(EM_SETCUEBANNER, 1, wide(hint).as_pcwstr().0 as isize);
+    edit
+}
+
+unsafe fn text_of(edit: HWND) -> String {
+    let mut units = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
+    let n = GetWindowTextW(edit, &mut units) as usize;
+    String::from_utf16_lossy(&units[..n])
+}
+
+/// Show the text boxes the panel's state calls for, and give the keyboard to
+/// the one being typed in, or to the panel.
+unsafe fn sync_boxes(hwnd: HWND, st: &State) {
+    let shown = [
+        (st.name_box, st.every_day),
+        (st.search_box, st.picker.is_some()),
+    ];
+    for (edit, _) in shown.iter().filter(|(_, on)| *on) {
+        let _ = ShowWindow(*edit, SW_SHOWNA);
+    }
+    let wanted = match st.focus {
+        _ if st.picker.is_some() => st.search_box,
+        Field::Name if st.every_day => st.name_box,
+        _ => hwnd,
+    };
+    if GetFocus() != wanted {
+        let _ = SetFocus(Some(wanted));
+    }
+    for (edit, _) in shown.iter().filter(|(_, on)| !*on) {
+        let _ = ShowWindow(*edit, SW_HIDE);
+    }
+}
+
+/// Bring the window in line with the panel's state after it changed.
+unsafe fn refresh(hwnd: HWND, st: &State) {
+    relayout(hwnd, st);
+    sync_boxes(hwnd, st);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn open_picker(st: &mut State) {
+    st.focus = Field::Icon;
+    let _ = SetWindowTextW(st.search_box, PCWSTR::null());
+    st.picker = Some(Picker::new("", &st.daily.icon));
+}
+
+/// Take the icon at `index` among those found, close the picker and go on to
+/// the name.
+fn pick_icon(st: &mut State, index: usize) {
+    let found = st.picker.as_ref().and_then(|p| p.found.get(index));
+    if let Some(icon) = found {
+        st.daily.icon = icon.name.to_string();
+        st.picker = None;
+        st.focus = Field::Name;
+    }
+}
+
+/// Send the keys that work the panel or the icon grid to the panel, rather
+/// than to the text box being typed in.
+fn redirect_key(st: &State, hwnd: HWND, msg: &mut MSG) {
+    if msg.message != WM_KEYDOWN {
+        return;
+    }
+    let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let panel = matches!(key, VK_TAB | VK_RETURN | VK_ESCAPE);
+    let grid = matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
+    let ours = match msg.hwnd {
+        h if h == st.name_box => panel,
+        h if h == st.search_box => panel || grid,
+        _ => false,
+    };
+    if ours {
+        msg.hwnd = hwnd;
+    }
+}
+
+/// A key pressed while the icon picker is open.
+unsafe fn picker_key(st: &mut State, key: VIRTUAL_KEY) {
+    let Some(picker) = st.picker.as_mut() else {
         return;
     };
-    let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-    let (back, ink) = match selected {
-        true => (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT),
-        false => (COLOR_MENU, COLOR_MENUTEXT),
+    match key {
+        VK_LEFT => picker.step(-1),
+        VK_RIGHT => picker.step(1),
+        VK_UP => picker.step(-(GRID_COLUMNS as isize)),
+        VK_DOWN => picker.step(GRID_COLUMNS as isize),
+        VK_RETURN => {
+            let at = picker.at;
+            pick_icon(st, at);
+        }
+        VK_ESCAPE => st.picker = None,
+        VK_TAB => {
+            st.picker = None;
+            st.focus = Field::Name;
+        }
+        _ => {}
+    }
+}
+
+/// Whether a menu is open on this thread, such as a text box's right-click
+/// menu.
+unsafe fn menu_open() -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
     };
-    FillRect(item.hDC, &item.rcItem, GetSysColorBrush(back));
-    SetBkMode(item.hDC, TRANSPARENT);
-    let ink = COLORREF(GetSysColor(ink));
-    text(item.hDC, emoji, item.rcItem, st.font_picker, ink, CENTRED);
-}
-
-/// Show `menu` at `pt` until a line is chosen or it is dismissed, then
-/// destroy it, returning the chosen line's id, 0 for none.
-///
-/// A menu runs its own message loop, in which a lock coming due may close the
-/// panel through [`cancel`]. That waits for the menu to close, and the panel
-/// then closes here: `None` means it has, and its state is gone, so the
-/// caller must return without touching `st`.
-unsafe fn track_menu(
-    hwnd: HWND,
-    st: &mut State,
-    menu: HMENU,
-    flags: TRACK_POPUP_MENU_FLAGS,
-    pt: POINT,
-) -> Option<usize> {
-    st.in_menu = true;
-    let chosen = TrackPopupMenu(menu, flags, pt.x, pt.y, None, hwnd, None).0 as usize;
-    st.in_menu = false;
-    let _ = DestroyMenu(menu);
-    if st.cancel_pending {
-        let _ = DestroyWindow(hwnd);
-        return None;
-    }
-    Some(chosen)
-}
-
-/// Keep the unseen caret at the name being typed, and give it up when no name
-/// is.
-unsafe fn sync_caret(hwnd: HWND, st: &mut State) {
-    match st.every_day && st.focus == Field::Name {
-        true => {
-            if !st.caret {
-                st.caret = CreateCaret(hwnd, None, 1, 20).is_ok();
-            }
-            let field = name_box_rect();
-            let _ = SetCaretPos(field.left + 10, field.top + 6);
-        }
-        false if st.caret => {
-            let _ = DestroyCaret();
-            st.caret = false;
-        }
-        false => {}
-    }
+    GetGUIThreadInfo(GetCurrentThreadId(), &mut info).is_ok()
+        && info.flags.0 & GUI_INMENUMODE.0 != 0
 }
 
 unsafe fn paint(hwnd: HWND, st: &State) {
@@ -1316,6 +1438,10 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     };
     text(hdc, set_label, set_rect(), st.font_body, set_ink, CENTRED);
 
+    if let Some(picker) = &st.picker {
+        paint_picker(hdc, st, picker);
+    }
+
     let _ = BitBlt(screen, 0, 0, W, height(), Some(hdc), 0, 0, SRCCOPY);
     SelectObject(hdc, old_bitmap);
     let _ = DeleteObject(bitmap.into());
@@ -1382,15 +1508,16 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             st.day_cursor = day;
             st.switch_day();
         }
-        Target::NameBox => st.focus = Field::Name,
-        Target::Emoji => {
-            if !emoji_menu(hwnd, st) {
-                return;
-            }
+        Target::Icon => open_picker(st),
+        Target::Cell(i) => pick_icon(st, i),
+        Target::RemoveIcon => {
+            st.daily.icon.clear();
+            st.picker = None;
         }
+        Target::PickerAway => st.picker = None,
+        Target::PickerBack => {}
     }
-    relayout(hwnd, st);
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    refresh(hwnd, st);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1402,25 +1529,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_PAINT => {
             paint(hwnd, st);
-            sync_caret(hwnd, st);
             LRESULT(0)
         }
-        WM_MEASUREITEM => {
-            let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-            if item.CtlType != ODT_MENU {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            item.itemWidth = PICKER_CELL;
-            item.itemHeight = PICKER_CELL;
-            LRESULT(1)
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, c(INK));
+            SetBkColor(hdc, c(SUNKEN));
+            LRESULT(st.box_brush.0 as isize)
         }
-        WM_DRAWITEM => {
-            let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            if item.CtlType != ODT_MENU {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
+        WM_SETFOCUS => {
+            sync_boxes(hwnd, st);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let edit = HWND(lparam.0 as *mut _);
+            match ((wparam.0 >> 16) & 0xFFFF) as u32 {
+                EN_SETFOCUS if edit == st.name_box && st.focus != Field::Name => {
+                    st.focus = Field::Name;
+                    st.picker = None;
+                    refresh(hwnd, st);
+                }
+                EN_CHANGE if edit == st.search_box && st.picker.is_some() => {
+                    st.picker = Some(Picker::new(&text_of(edit), ""));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                _ => {}
             }
-            draw_picker_item(st, item);
-            LRESULT(1)
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = point(lparam);
+            if let (Some(Target::Cell(i)), Some(p)) = (target_at(st, x, y), st.picker.as_mut()) {
+                if p.at != i {
+                    p.at = i;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
@@ -1444,28 +1589,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_CHAR => {
-            if !st.every_day || st.focus != Field::Name {
-                return LRESULT(0);
-            }
-            if !st.daily_name.type_unit(wparam.0 as u32) {
-                return LRESULT(0);
-            }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
-        }
         WM_MOUSEWHEEL => {
             let mut p = POINT {
                 x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
             };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-            if let Some(field) = field_at(st, p.y) {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            if let Some(picker) = st.picker.as_mut() {
+                picker.scroll(if delta > 0 { -2 } else { 2 });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if let Some(field) = field_at(st, p.y) {
                 let by = step(field, GetKeyState(VK_SHIFT.0 as i32) < 0);
                 st.focus = field;
                 st.change(field, if delta > 0 { by } else { -by });
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                refresh(hwnd, st);
             }
             LRESULT(0)
         }
@@ -1473,7 +1611,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let key = wparam.0 as u16;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let by = step(st.focus, shift);
+            if st.picker.is_some() {
+                picker_key(st, VIRTUAL_KEY(key));
+                refresh(hwnd, st);
+                return LRESULT(0);
+            }
             match key {
+                k if st.focus == Field::Icon && (k == VK_SPACE.0 || k == VK_DOWN.0) => {
+                    open_picker(st)
+                }
                 k if k == VK_ESCAPE.0 => {
                     finish(hwnd, None);
                     return LRESULT(0);
@@ -1496,7 +1642,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 k if k == VK_SPACE.0 && st.focus == Field::Days => st.switch_day(),
                 _ => return LRESULT(0),
             }
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            refresh(hwnd, st);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1504,18 +1650,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let st = Box::from_raw(ptr);
             *st.finished = true;
-            for font in [
-                st.font_eyebrow,
-                st.font_title,
-                st.font_body,
-                st.font_small,
-                st.font_picker,
-            ] {
+            for font in [st.font_eyebrow, st.font_title, st.font_body, st.font_small] {
                 let _ = DeleteObject(font.into());
             }
-            if st.caret {
-                let _ = DestroyCaret();
-            }
+            let _ = DeleteObject(st.box_brush.into());
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

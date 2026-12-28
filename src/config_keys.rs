@@ -80,9 +80,9 @@ pub fn set(
         )));
     }
     let named = key.starts_with("lock.daily.");
-    if named && key.ends_with(".emoji") && crate::config::clean_emoji(value).is_none() {
+    if named && key.ends_with(".icon") && crate::icons::clean(value) != value.trim() {
         return Err(KeyError(format!(
-            "{key} takes one emoji, not `{value}`\n  taskbar-focus.exe --set {key} \u{2615}"
+            "{key} takes the name of an icon in the lock panel, not `{value}`\n  taskbar-focus.exe --set {key} coffee"
         )));
     }
     if named && key.ends_with(".name") && value.trim().is_empty() {

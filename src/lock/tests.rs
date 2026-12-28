@@ -486,7 +486,7 @@ fn daily(id: u64, h: u16, m: u16, locked: i64, strict: bool) -> DailyLock {
     DailyLock {
         id,
         name: format!("Lock {id}"),
-        emoji: String::new(),
+        icon: String::new(),
         time: ClockTime(h * 60 + m),
         days: Days(0x7F),
         locked_minutes: locked,

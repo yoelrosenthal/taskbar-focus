@@ -43,6 +43,8 @@ const GAP: i32 = 12;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Content {
     pub title: String,
+    /// The icon-font character before the title, empty for none.
+    pub icon: &'static str,
     pub body: String,
     pub buttons: Vec<String>,
     /// The button that also has a drop-down arrow.
@@ -55,6 +57,7 @@ impl Content {
     pub fn notice(title: &str, body: &str) -> Self {
         Content {
             title: title.into(),
+            icon: "",
             body: body.into(),
             buttons: vec!["Dismiss".into()],
             split: None,
@@ -112,6 +115,10 @@ impl Content {
         let lengths = postpone_lengths(card.postpone_minutes).len();
         Content {
             title,
+            icon: match card.kind {
+                CardKind::Upcoming => card.what.glyph(),
+                _ => "",
+            },
             body,
             buttons: card.actions.iter().map(|a| label(*a, card)).collect(),
             split: card
@@ -295,6 +302,8 @@ pub fn close(hwnd: HWND) {
     }
 }
 
+/// Draw `s` in `rc`. An empty one is skipped, since Windows reads the text even
+/// when told it has no characters.
 unsafe fn text(
     hdc: HDC,
     font: HFONT,
@@ -303,6 +312,9 @@ unsafe fn text(
     mut rc: RECT,
     how: DRAW_TEXT_FORMAT,
 ) {
+    if s.is_empty() {
+        return;
+    }
     let old = SelectObject(hdc, font.into());
     SetTextColor(hdc, color);
     let mut units: Vec<u16> = s.encode_utf16().collect();
@@ -335,12 +347,15 @@ unsafe fn paint(hdc: HDC, st: &State) {
         rgb(0xD2, 0xCB, 0xC4),
         "PC LOCK",
     );
+    let ink = rgb(0xF7, 0xF5, 0xF2);
+    let title_left = if st.content.icon.is_empty() { 28 } else { 68 };
+    crate::ui::fluent::paint_glyph(hdc, rect(28, 68, 58, 104), st.content.icon, 28, ink);
     text(
         hdc,
         st.font_title,
-        rgb(0xF7, 0xF5, 0xF2),
+        ink,
         &st.content.title,
-        rect(28, 64, W - 28, 108),
+        rect(title_left, 64, W - 28, 108),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     text(

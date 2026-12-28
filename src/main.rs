@@ -43,6 +43,7 @@ mod clock;
 mod config;
 mod config_keys;
 mod explain;
+mod icons;
 mod lock;
 mod orchestrator;
 mod os;

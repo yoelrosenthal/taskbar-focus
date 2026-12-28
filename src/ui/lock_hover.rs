@@ -112,6 +112,8 @@ pub struct Timeline {
 #[derive(Clone, PartialEq)]
 pub struct TodayRow {
     pub time: String,
+    /// The icon-font character before the name, empty for none.
+    pub icon: &'static str,
     pub name: String,
     /// Where it stands: "Done", "Next" and so on.
     pub state: String,
@@ -129,6 +131,8 @@ pub struct TodayRow {
 #[derive(Clone, PartialEq)]
 pub struct Content {
     pub title: String,
+    /// The icon-font character before the title, empty for none.
+    pub icon: &'static str,
     /// Lines under the title.
     pub detail: Vec<String>,
     pub timeline: Option<Timeline>,
@@ -679,14 +683,16 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
         bottom,
     };
     let how = DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS;
-    text(
-        hdc,
-        st.font_title,
-        c(INK),
-        &st.content.title,
-        row(PAD, PAD + 24),
-        how,
-    );
+    let mut title = row(PAD, PAD + 24);
+    if !st.content.icon.is_empty() {
+        let icon = RECT {
+            right: PAD + 20,
+            ..title
+        };
+        crate::ui::fluent::paint_glyph(hdc, icon, st.content.icon, 20, c(INK));
+        title.left += 28;
+    }
+    text(hdc, st.font_title, c(INK), &st.content.title, title, how);
     for (i, line) in st.content.detail.iter().enumerate() {
         let top = PAD + 28 + LINE_H * i as i32;
         text(
@@ -793,12 +799,18 @@ unsafe fn paint_today(hdc: HDC, st: &State) {
             line(state_left, state_right + 1),
             how,
         );
+        let mut name_left = PAD + 74;
+        if !row.icon.is_empty() {
+            let icon = line(name_left, name_left + 16);
+            crate::ui::fluent::paint_glyph(hdc, icon, row.icon, 16, c(ink));
+            name_left += 22;
+        }
         text(
             hdc,
             st.font_body,
             c(ink),
             &row.name,
-            line(PAD + 74, state_left - 8),
+            line(name_left, state_left - 8),
             how,
         );
         for (shown, rc, glyph, which) in [
