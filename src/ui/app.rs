@@ -1167,13 +1167,11 @@ impl App {
                 crate::ui::lock_once::short_minutes(lock.lead_minutes),
                 crate::ui::lock_once::short_minutes(lock.locked_minutes)
             );
-            lines.line(
-                MF_STRING,
-                ID_SAVED_LOCK + i,
-                &label,
-                glyph::SAVED_LOCK,
-                None,
-            );
+            let glyph = match lock.emoji.is_empty() {
+                true => glyph::SAVED_LOCK,
+                false => lock.emoji.as_str(),
+            };
+            lines.line(MF_STRING, ID_SAVED_LOCK + i, &label, glyph, None);
         }
         match self.orch.lock_status() {
             Status::Open {

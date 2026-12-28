@@ -373,7 +373,9 @@ pub fn set_face(lf: &mut LOGFONTW, name: &str) {
 ///
 /// Menus keep the bitmap they are given, so each glyph and colour is drawn
 /// once and kept for the life of the process. A failed drawing is not kept,
-/// so the next menu tries again. An empty glyph has no bitmap.
+/// so the next menu tries again. An empty glyph has no bitmap. A glyph outside
+/// the icon font's private range, such as an emoji, is drawn from Segoe UI
+/// Emoji in the same single colour.
 pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
     if glyph.is_empty() {
         return HBITMAP::default();
@@ -426,7 +428,17 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
         lfQuality: ANTIALIASED_QUALITY,
         ..Default::default()
     };
-    let font = icon_font(&base);
+    let font = match glyph
+        .chars()
+        .all(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
+    {
+        true => icon_font(&base),
+        false => {
+            let mut lf = base;
+            set_face(&mut lf, "Segoe UI Emoji");
+            CreateFontIndirectW(&lf)
+        }
+    };
     let old_font = SelectObject(dc, font.into());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, rgb(0xFFFFFF));

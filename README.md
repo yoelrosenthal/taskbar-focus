@@ -130,6 +130,10 @@ Right-click a button to rename it, update it to what the panel shows, or delete
 it. You can also edit them under **Saved locks** on the PC lock page of
 Settings; clear a name there to remove that lock. There is room for four.
 
+A button can carry an emoji, shown before its name and beside it in the tray
+menu. While typing the name, press the box to its left to pick one from a short
+list, or press **Win + .** to type any emoji.
+
 A saved lock that couldn't be cancelled once set, because it locks within 5
 minutes, or that is strict, asks before it is set.
 

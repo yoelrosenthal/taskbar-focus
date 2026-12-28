@@ -7,8 +7,10 @@
 //!
 //! Saved locks sit in a row of buttons above the lengths. Pressing one sets
 //! that lock, "+ Save" keeps what the panel shows under a typed name, and a
-//! right-click renames, updates or deletes one. The caller gets the saved
-//! locks back however the panel closes, to store them.
+//! right-click renames, updates or deletes one. While a name is typed, the
+//! box beside it picks an emoji from a short list, and an emoji typed in the
+//! name, such as from Windows' emoji panel, goes there instead. The caller
+//! gets the saved locks back however the panel closes, to store them.
 //!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
 //! length by one minute (five with Shift), Space switches Strict, Enter sets
@@ -30,7 +32,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_NAME_MAX};
+use crate::config::{
+    is_emoji_part, SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_EMOJI_MAX, SAVED_LOCK_NAME_MAX,
+};
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::format_when;
 use crate::ui::wide;
@@ -84,7 +88,63 @@ pub struct Outcome {
 /// name of the saved lock at `index`.
 struct Naming {
     text: String,
+    emoji: String,
     index: Option<usize>,
+    /// The first half of a character typed in two halves, as an emoji is.
+    high: Option<u16>,
+    /// Whether the last character typed went into the emoji, so the next
+    /// part of the same emoji joins it rather than replacing it.
+    in_emoji: bool,
+}
+
+impl Naming {
+    fn new(text: &str, emoji: &str, index: Option<usize>) -> Self {
+        Naming {
+            text: text.to_string(),
+            emoji: emoji.to_string(),
+            index,
+            high: None,
+            in_emoji: false,
+        }
+    }
+
+    /// Take one typed UTF-16 unit, returning whether anything changed.
+    /// Backspace in an empty name clears the emoji.
+    fn type_unit(&mut self, unit: u32) -> bool {
+        let code = match (self.high.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.high = Some(unit as u16);
+                return false;
+            }
+            (Some(high), 0xDC00..=0xDFFF) => {
+                0x10000 + ((u32::from(high) - 0xD800) << 10) + (unit - 0xDC00)
+            }
+            (_, code) => code,
+        };
+        match char::from_u32(code) {
+            Some('\u{8}') => {
+                self.in_emoji = false;
+                if self.text.pop().is_none() {
+                    self.emoji.clear();
+                }
+            }
+            Some(ch) if is_emoji_part(ch) => {
+                if !self.in_emoji {
+                    self.emoji.clear();
+                }
+                if self.emoji.chars().count() < SAVED_LOCK_EMOJI_MAX {
+                    self.emoji.push(ch);
+                }
+                self.in_emoji = true;
+            }
+            Some(ch) if !ch.is_control() && self.text.chars().count() < SAVED_LOCK_NAME_MAX => {
+                self.text.push(ch);
+                self.in_emoji = false;
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 /// The part of the panel the keyboard acts on.
@@ -108,6 +168,8 @@ enum Target {
     Tile(usize),
     /// "+ Save", which starts naming a new saved lock.
     Add,
+    /// The emoji box beside the name being typed.
+    Emoji,
     NameSave,
     NameCancel,
 }
@@ -142,6 +204,7 @@ impl State {
                     if !typed.is_empty() {
                         lock.name = typed.to_string();
                     }
+                    lock.emoji = naming.emoji.clone();
                 }
             }
             None if self.saved.len() < MAX_SAVED_LOCKS => {
@@ -154,6 +217,7 @@ impl State {
                     lead_minutes: self.choice.lead,
                     locked_minutes: self.choice.locked,
                     strict: self.choice.strict,
+                    emoji: naming.emoji.clone(),
                 });
             }
             None => {}
@@ -236,9 +300,14 @@ fn tile_rect(index: usize, count: usize) -> RECT {
     rect(left, TILES_TOP, right, TILES_TOP + TILE_H)
 }
 
+/// The box that picks the emoji, first in the row where a name is typed.
+fn emoji_rect() -> RECT {
+    rect(PAD, TILES_TOP + 9, PAD + 40, TILES_TOP + 41)
+}
+
 /// The box a name is typed into, in place of the saved-lock row.
 fn name_box_rect() -> RECT {
-    rect(PAD + 52, TILES_TOP + 9, W - PAD - 112, TILES_TOP + 41)
+    rect(PAD + 48, TILES_TOP + 9, W - PAD - 112, TILES_TOP + 41)
 }
 
 fn name_save_rect() -> RECT {
@@ -313,6 +382,9 @@ fn hit(rc: RECT, x: i32, y: i32) -> bool {
 
 fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
     if st.naming.is_some() {
+        if hit(emoji_rect(), x, y) {
+            return Some(Target::Emoji);
+        }
         if hit(name_save_rect(), x, y) {
             return Some(Target::NameSave);
         }
@@ -636,14 +708,29 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
 unsafe fn paint_tiles(hdc: HDC, st: &State) {
     let clipped = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0);
     if let Some(naming) = &st.naming {
-        text(
-            hdc,
-            "Name",
-            rect(PAD, TILES_TOP, PAD + 50, TILES_TOP + TILE_H),
-            st.font_body,
-            c(INK),
-            ONE_LINE,
-        );
+        let emoji_fill = match st.pressed == Some(Target::Emoji) {
+            true => c(EDGE),
+            false => c(RAISED),
+        };
+        fill_round(hdc, emoji_rect(), emoji_fill, emoji_fill, 8);
+        match naming.emoji.is_empty() {
+            true => text(
+                hdc,
+                "\u{263A}+",
+                emoji_rect(),
+                st.font_body,
+                c(FAINT),
+                CENTRED,
+            ),
+            false => text(
+                hdc,
+                &naming.emoji,
+                emoji_rect(),
+                st.font_title,
+                c(INK),
+                CENTRED,
+            ),
+        }
         let field = name_box_rect();
         fill_round(hdc, field, c(SUNKEN), c(FOCUS), 8);
         let inner = rect(field.left + 10, field.top, field.right - 8, field.bottom);
@@ -692,7 +779,11 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 };
                 fill_round(hdc, rc, fill, fill, 10);
                 let name = rect(rc.left + 8, rc.top + 6, rc.right - 6, rc.top + 26);
-                text(hdc, &lock.name, name, st.font_tile, c(INK), clipped);
+                let label = match lock.emoji.is_empty() {
+                    true => lock.name.clone(),
+                    false => format!("{} {}", lock.emoji, lock.name),
+                };
+                text(hdc, &label, name, st.font_tile, c(INK), clipped);
                 let lengths = match count < MAX_SAVED_LOCKS {
                     true => format!(
                         "in {} \u{b7} {}",
@@ -734,6 +825,64 @@ pub fn short_minutes(minutes: i64) -> String {
     }
 }
 
+/// The emoji offered for a saved lock, for rest, meals, movement and sleep.
+const EMOJI_CHOICES: [&str; 10] = [
+    "\u{2615}",
+    "\u{1F37D}",
+    "\u{1F440}",
+    "\u{1F9D8}",
+    "\u{1F6B6}",
+    "\u{1F3C3}",
+    "\u{1F4A7}",
+    "\u{1F4DA}",
+    "\u{1F634}",
+    "\u{1F319}",
+];
+
+/// The emoji picker under the emoji box: the short list in columns of three,
+/// "No emoji", and a reminder that Windows' emoji panel types any other.
+unsafe fn emoji_menu(hwnd: HWND, st: &mut State) {
+    const NONE: usize = 100;
+    const PER_COLUMN: usize = 3;
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let items = EMOJI_CHOICES
+        .iter()
+        .map(|e| (*e, MF_STRING))
+        .chain([("No emoji", MF_STRING), ("Any other: Win + .", MF_GRAYED)]);
+    for (i, (label, flags)) in items.enumerate() {
+        let flags = match i > 0 && i % PER_COLUMN == 0 {
+            true => flags | MF_MENUBARBREAK,
+            false => flags,
+        };
+        let id = match i < EMOJI_CHOICES.len() {
+            true => i + 1,
+            false => NONE + i,
+        };
+        let _ = AppendMenuW(menu, flags, id, wide(label).as_pcwstr());
+    }
+    let slot = emoji_rect();
+    let mut pt = POINT {
+        x: slot.left,
+        y: slot.bottom + 4,
+    };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0 as usize;
+    let _ = DestroyMenu(menu);
+    let Some(naming) = st.naming.as_mut() else {
+        return;
+    };
+    match chosen {
+        n if (1..=EMOJI_CHOICES.len()).contains(&n) => {
+            naming.emoji = EMOJI_CHOICES[n - 1].to_string()
+        }
+        n if n == NONE + EMOJI_CHOICES.len() => naming.emoji.clear(),
+        _ => return,
+    }
+    naming.in_emoji = false;
+}
+
 /// The menu of a saved lock's button: rename, update to what the panel shows,
 /// or delete it.
 unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
@@ -766,10 +915,8 @@ unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
     let _ = DestroyMenu(menu);
     match chosen.0 as usize {
         RENAME => {
-            st.naming = Some(Naming {
-                text: st.saved[index].name.clone(),
-                index: Some(index),
-            })
+            let lock = &st.saved[index];
+            st.naming = Some(Naming::new(&lock.name, &lock.emoji, Some(index)))
         }
         UPDATE => {
             let lock = &mut st.saved[index];
@@ -959,12 +1106,8 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             let lock = st.saved[index].clone();
             return finish(hwnd, Some(Action::Saved(lock)));
         }
-        Target::Add => {
-            st.naming = Some(Naming {
-                text: String::new(),
-                index: None,
-            })
-        }
+        Target::Add => st.naming = Some(Naming::new("", "", None)),
+        Target::Emoji => emoji_menu(hwnd, st),
         Target::NameSave => st.commit_name(),
         Target::NameCancel => st.naming = None,
     }
@@ -1015,16 +1158,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some(naming) = st.naming.as_mut() else {
                 return LRESULT(0);
             };
-            match char::from_u32(wparam.0 as u32) {
-                Some('\u{8}') => {
-                    naming.text.pop();
-                }
-                Some(ch)
-                    if !ch.is_control() && naming.text.chars().count() < SAVED_LOCK_NAME_MAX =>
-                {
-                    naming.text.push(ch)
-                }
-                _ => return LRESULT(0),
+            if !naming.type_unit(wparam.0 as u32) {
+                return LRESULT(0);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)

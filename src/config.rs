@@ -51,12 +51,41 @@ pub struct SavedLock {
     pub locked_minutes: i64,
     #[serde(default)]
     pub strict: bool,
+    /// An emoji shown before the name and as its tray menu icon; empty for
+    /// none.
+    #[serde(default)]
+    pub emoji: String,
 }
 
 /// The most saved locks there can be: as many as fit across the lock panel.
 pub const MAX_SAVED_LOCKS: usize = 4;
 /// The longest name a saved lock can have, in characters.
 pub const SAVED_LOCK_NAME_MAX: usize = 20;
+/// The most characters a saved lock's emoji can hold. One emoji can take
+/// several, joined into one picture or given a skin tone.
+pub const SAVED_LOCK_EMOJI_MAX: usize = 8;
+
+/// Whether `ch` can be part of an emoji: a pictograph, a regional indicator
+/// or skin tone, or the joiners and selectors that combine them.
+pub fn is_emoji_part(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1F000..=0x1FAFF
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0x200D
+            | 0xFE0F
+            | 0xE0020..=0xE007F)
+}
+
+/// The emoji of `typed`, or `None` when it holds anything else.
+pub fn clean_emoji(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    match typed.chars().all(is_emoji_part) {
+        true => Some(typed.chars().take(SAVED_LOCK_EMOJI_MAX).collect()),
+        false => None,
+    }
+}
 
 impl SavedLock {
     /// Whether setting it needs a second thought: it either can't be
@@ -73,12 +102,14 @@ fn default_saved_locks() -> Vec<SavedLock> {
             lead_minutes: 1,
             locked_minutes: 2,
             strict: false,
+            emoji: "\u{1F440}".into(),
         },
         SavedLock {
             name: "Lunch".into(),
             lead_minutes: 10,
             locked_minutes: 30,
             strict: false,
+            emoji: "\u{1F37D}".into(),
         },
     ]
 }
@@ -91,6 +122,7 @@ pub fn clean_saved_locks(locks: &mut Vec<SavedLock>) {
         l.name = l.name.trim().chars().take(SAVED_LOCK_NAME_MAX).collect();
         l.lead_minutes = l.lead_minutes.clamp(lead.0, lead.1);
         l.locked_minutes = l.locked_minutes.clamp(locked.0, locked.1);
+        l.emoji = clean_emoji(&l.emoji).unwrap_or_default();
         !l.name.is_empty()
     });
     locks.truncate(MAX_SAVED_LOCKS);

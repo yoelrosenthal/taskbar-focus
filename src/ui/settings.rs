@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
     Config, LengthPreset, Preset, SavedLock, Shortcuts, WakePolicy, MAX_SAVED_LOCKS,
-    SAVED_LOCK_NAME_MAX,
+    SAVED_LOCK_EMOJI_MAX, SAVED_LOCK_NAME_MAX,
 };
 use crate::lock::settings::{ClockTime, DayLock, LockSettings};
 use crate::os::localtime::{day_halves, DAY_NAMES};
@@ -129,6 +129,7 @@ const ID_SAVED_NAME: usize = 400;
 const ID_SAVED_LEAD: usize = 410;
 const ID_SAVED_LOCKED: usize = 420;
 const ID_SAVED_STRICT: usize = 430;
+const ID_SAVED_EMOJI: usize = 440;
 const ID_KEYS: usize = 220;
 /// The first of the shortcut fields, one for each of [`shortcuts::ALL`].
 const ID_KEY: usize = 230;
@@ -295,7 +296,8 @@ const COLON_W: i32 = 12;
 /// Width of the AM/PM drop-down.
 const HALF_W: i32 = 76;
 /// Width of a saved lock's name box, and of each of its minute boxes.
-const SAVED_NAME_W: i32 = 190;
+const SAVED_NAME_W: i32 = 146;
+const SAVED_EMOJI_W: i32 = 44;
 const SAVED_MINUTES_W: i32 = 60;
 /// Space between neighbouring cards.
 const GAP: i32 = 4;
@@ -402,6 +404,7 @@ impl DayControls {
 /// them.
 #[derive(Clone, Copy, Default)]
 struct SavedControls {
+    emoji: HWND,
     lead: HWND,
     lead_word: HWND,
     locked: HWND,
@@ -411,8 +414,9 @@ struct SavedControls {
 }
 
 impl SavedControls {
-    fn all(&self) -> [HWND; 6] {
+    fn all(&self) -> [HWND; 7] {
         [
+            self.emoji,
             self.lead,
             self.lead_word,
             self.locked,
@@ -1112,6 +1116,25 @@ impl Rows {
     /// One slot for a saved lock, on a single line. An empty name leaves the
     /// slot unused.
     unsafe fn saved_lock(&mut self, slot: usize, lock: Option<&SavedLock>) {
+        let emoji = self.edit(ID_SAVED_EMOJI + slot, "", SAVED_EMOJI_W);
+        SendMessageW(
+            emoji,
+            EM_LIMITTEXT,
+            Some(WPARAM(2 * SAVED_LOCK_EMOJI_MAX)),
+            None,
+        );
+        let emoji_cue = wide("\u{263A}");
+        SendMessageW(
+            emoji,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(emoji_cue.as_pcwstr().0 as isize)),
+        );
+        tip(
+            self.tooltip,
+            emoji,
+            "An emoji for the button and the tray menu. Press Win + . to pick one.",
+        );
         let name = self.edit(ID_SAVED_NAME + slot, "", SAVED_NAME_W);
         SendMessageW(name, EM_LIMITTEXT, Some(WPARAM(SAVED_LOCK_NAME_MAX)), None);
         let cue = wide("Add a saved lock");
@@ -1150,6 +1173,7 @@ impl Rows {
             e
         };
         let controls = SavedControls {
+            emoji,
             lead_word: word("in"),
             lead: minutes(
                 ID_SAVED_LEAD + slot,
@@ -1175,7 +1199,7 @@ impl Rows {
             saved: controls,
             ctl_h: FIELD_H,
             label: "Saved lock",
-            description: "name lock in minutes for strict button",
+            description: "name emoji lock in minutes for strict button",
             help: "",
             ..Row::default()
         });
@@ -2122,6 +2146,8 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             let text_y = y + (card_h - EDIT_H) / 2;
             let s = &it.saved;
             let mut x = left + 16;
+            text_box(s.emoji, false, x, control_y, SAVED_EMOJI_W);
+            x += SAVED_EMOJI_W + 4;
             text_box(it.hwnd, false, x, control_y, SAVED_NAME_W);
             x += SAVED_NAME_W + 4;
             show(s.lead_word, x, text_y, 28, EDIT_H);
@@ -3017,6 +3043,13 @@ unsafe fn read_saved_locks(pane: HWND) -> Result<Vec<SavedLock>, String> {
                 "a locked time",
             )?,
             strict: checked(pane, ID_SAVED_STRICT + slot),
+            emoji: crate::config::clean_emoji(&text_of(pane, ID_SAVED_EMOJI + slot)).ok_or_else(
+                || {
+                    format!(
+                        "The emoji of \"{name}\" can only hold an emoji. Press Win + . to pick one."
+                    )
+                },
+            )?,
             name,
         });
     }
@@ -3030,15 +3063,17 @@ unsafe fn fill_saved_slot(pane: HWND, slot: usize, lock: Option<&SavedLock>) {
             let _ = SetWindowTextW(h, wide(text).as_pcwstr());
         }
     };
-    let (name, lead, locked, strict) = match lock {
+    let (name, lead, locked, strict, emoji) = match lock {
         Some(l) => (
             l.name.clone(),
             l.lead_minutes.to_string(),
             l.locked_minutes.to_string(),
             l.strict,
+            l.emoji.clone(),
         ),
-        None => (String::new(), String::new(), String::new(), false),
+        None => Default::default(),
     };
+    set_text(ID_SAVED_EMOJI + slot, &emoji);
     set_text(ID_SAVED_NAME + slot, &name);
     set_text(ID_SAVED_LEAD + slot, &lead);
     set_text(ID_SAVED_LOCKED + slot, &locked);
