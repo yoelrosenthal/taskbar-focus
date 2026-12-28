@@ -6,15 +6,15 @@
 //! times its size onto the colour it will sit on, then scaled down with
 //! averaging. Text is drawn afterwards at normal size, so it keeps ClearType.
 
-use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetDC,
-    GetStockObject, GetTextExtentPoint32W, GetTextFaceW, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC, HFONT, LOGFONTW, NULL_PEN, SRCCOPY,
-    TRANSPARENT,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiAlphaBlend,
+    GdiFlush, GetDC, GetStockObject, GetTextFaceW, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC,
+    HFONT, LOGFONTW, NULL_PEN, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
@@ -398,29 +398,60 @@ pub fn set_face(lf: &mut LOGFONTW, name: &str) {
     }
 }
 
-/// A glyph of the icon font as a bitmap with transparency, drawn in `colour`,
-/// for the icon column of a menu. It is the size of a small icon, 16 pixels at
-/// normal scaling.
-///
-/// Menus keep the bitmap they are given, so each glyph and colour is drawn
-/// once and kept for the life of the process. A failed drawing is not kept,
-/// so the next menu tries again. An empty glyph has no bitmap. A glyph outside
-/// the icon font's private range, such as an emoji, is drawn from Segoe UI
-/// Emoji in the same single colour.
+/// A glyph of the icon font as [`sized_glyph`] draws it, for the icon column of
+/// a menu. It is the size of a small icon, 16 pixels at normal scaling.
 pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    sized_glyph(glyph, colour, size)
+}
+
+/// Draw a glyph of the icon font in the middle of `rc`, `size` pixels wide and
+/// smoothed as [`draw_glyph`] does. An empty glyph draws nothing.
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+pub unsafe fn paint_glyph(hdc: HDC, rc: RECT, glyph: &str, size: i32, colour: COLORREF) {
+    let bitmap = sized_glyph(glyph, hex(colour), size);
+    if bitmap.is_invalid() {
+        return;
+    }
+    let source = CreateCompatibleDC(Some(hdc));
+    let old = SelectObject(source, bitmap.into());
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let x = (rc.left + rc.right - size) / 2;
+    let y = (rc.top + rc.bottom - size) / 2;
+    let _ = GdiAlphaBlend(hdc, x, y, size, size, source, 0, 0, size, size, blend);
+    SelectObject(source, old);
+    let _ = DeleteDC(source);
+}
+
+/// A glyph of the icon font as a bitmap with transparency, `size` pixels
+/// square and drawn in `colour`.
+///
+/// Menus keep the bitmap they are given, so each glyph, colour and size is
+/// drawn once and kept for the life of the process. A failed drawing is not
+/// kept, so the next use tries again. An empty glyph has no bitmap.
+fn sized_glyph(glyph: &str, colour: u32, size: i32) -> HBITMAP {
     if glyph.is_empty() {
         return HBITMAP::default();
     }
     use std::collections::HashMap;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<(String, u32), isize>>> = Mutex::new(None);
+    /// A glyph, its colour and its size.
+    type Key = (String, u32, i32);
+    static CACHE: Mutex<Option<HashMap<Key, isize>>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
-    let key = (glyph.to_string(), colour);
+    let key = (glyph.to_string(), colour, size);
     if let Some(&raw) = cache.get(&key) {
         return HBITMAP(raw as *mut _);
     }
-    let raw = unsafe { draw_glyph(glyph, colour) };
+    let raw = unsafe { draw_glyph(glyph, colour, size) };
     if raw != 0 {
         cache.insert(key, raw);
     }
@@ -431,7 +462,7 @@ pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
 /// them as measured; higher values make strokes look heavier.
 const GLYPH_CONTRAST: f32 = 1.5;
 
-/// Draw a glyph for [`glyph_bitmap`].
+/// Draw a glyph for [`sized_glyph`].
 ///
 /// At 16 pixels Windows draws this font without smoothing, so curves and
 /// diagonals come out as hard steps beside crisp straight lines. The glyph is
@@ -440,8 +471,7 @@ const GLYPH_CONTRAST: f32 = 1.5;
 /// opacity, the way Windows' own menu icons are smoothed. Partly covered
 /// pixels are then darkened by [`GLYPH_CONTRAST`], so that the thin strokes
 /// read as solid lines rather than grey ones.
-unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
-    let size = GetSystemMetrics(SM_CXSMICON).max(16);
+unsafe fn draw_glyph(glyph: &str, colour: u32, size: i32) -> isize {
     let big = size * SCALE;
     let Some((large, large_bits)) = dib(big) else {
         return 0;
@@ -459,13 +489,7 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
         lfQuality: ANTIALIASED_QUALITY,
         ..Default::default()
     };
-    let font = match glyph
-        .chars()
-        .all(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
-    {
-        true => icon_font(&base),
-        false => emoji_font(dc, &base, glyph, big),
-    };
+    let font = icon_font(&base);
     let old_font = SelectObject(dc, font.into());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, rgb(0xFFFFFF));
@@ -498,27 +522,6 @@ unsafe fn draw_glyph(glyph: &str, colour: u32) -> isize {
     let _ = DeleteDC(dc);
     let _ = DeleteObject(large.into());
     bitmap.0 as isize
-}
-
-/// Segoe UI Emoji at the largest size at which `glyph` fits a square of
-/// `side` pixels. Its emoji are wider and taller than the size asked for, so
-/// at that size they would be cut off.
-unsafe fn emoji_font(dc: HDC, base: &LOGFONTW, glyph: &str, side: i32) -> HFONT {
-    let mut lf = *base;
-    set_face(&mut lf, "Segoe UI Emoji");
-    let font = CreateFontIndirectW(&lf);
-    let text: Vec<u16> = glyph.encode_utf16().collect();
-    let old = SelectObject(dc, font.into());
-    let mut size = SIZE::default();
-    let measured = GetTextExtentPoint32W(dc, &text, &mut size).as_bool();
-    SelectObject(dc, old);
-    let largest = size.cx.max(size.cy);
-    if !measured || largest <= side {
-        return font;
-    }
-    let _ = DeleteObject(font.into());
-    lf.lfHeight = base.lfHeight * side / largest;
-    CreateFontIndirectW(&lf)
 }
 
 /// The brightest channel of a pixel drawn white on black.

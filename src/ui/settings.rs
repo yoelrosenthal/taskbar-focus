@@ -472,8 +472,8 @@ struct State {
     /// Presets as currently edited, so switching the combo keeps changes.
     presets: Vec<Preset>,
     current: usize,
-    /// How many daily locks there are, so that only their rows show.
-    daily_count: usize,
+    /// The icon of each daily lock there is; the rows beyond them stay hidden.
+    daily_icons: Vec<&'static str>,
 }
 
 /// Open the settings window. Returns its handle, or `None` if creation failed.
@@ -574,7 +574,7 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             content_h: 0,
             presets,
             current,
-            daily_count: config.lock.daily.len(),
+            daily_icons: daily_icons(&config.lock.daily),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         SetWindowLongPtrW(pane, GWLP_USERDATA, ptr as isize);
@@ -1912,11 +1912,13 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
         }
     }
 
-    let mut slot = 0;
-    for (i, it) in st.items.iter().enumerate() {
+    let mut icons = st.daily_icons.iter();
+    for (i, it) in st.items.iter_mut().enumerate() {
         if it.kind == Kind::Daily {
-            visible[i] &= slot < st.daily_count;
-            slot += 1;
+            match icons.next() {
+                Some(icon) => it.icon = icon,
+                None => visible[i] = false,
+            }
         }
     }
 
@@ -2991,10 +2993,6 @@ fn daily_texts(lock: Option<&DailyLock>) -> (String, String) {
     let Some(d) = lock else {
         return (String::new(), String::new());
     };
-    let name = match d.emoji.is_empty() {
-        true => d.name.clone(),
-        false => format!("{} {}", d.emoji, d.name),
-    };
     let desc = format!(
         "{} {}, locked for {} min{}",
         crate::os::localtime::format_time(d.time),
@@ -3002,7 +3000,15 @@ fn daily_texts(lock: Option<&DailyLock>) -> (String, String) {
         d.locked_minutes,
         if d.strict { ", strict" } else { "" }
     );
-    (name, desc)
+    (d.name.clone(), desc)
+}
+
+/// The icon at the left of each daily lock's row: its own, or a calendar.
+fn daily_icons(daily: &[DailyLock]) -> Vec<&'static str> {
+    daily
+        .iter()
+        .map(|d| crate::icons::find(&d.icon).map_or("\u{E787}", |i| i.glyph))
+        .collect()
 }
 
 /// Show `daily` in an open Settings window, after the lock panel changed them.
@@ -3024,7 +3030,7 @@ pub fn show_daily_locks(hwnd: HWND, daily: &[DailyLock]) {
                 }
             }
         }
-        st.daily_count = daily.len();
+        st.daily_icons = daily_icons(daily);
         if let Ok(add) = GetDlgItem(Some(st.pane), ID_DAILY_ADD as i32) {
             let _ = EnableWindow(add, daily.len() < MAX_DAILY_LOCKS);
         }

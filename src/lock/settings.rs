@@ -184,7 +184,7 @@ impl LockSettings {
         let daily = &mut self.daily;
         daily.retain_mut(|d| {
             d.name = d.name.trim().chars().take(DAILY_LOCK_NAME_MAX).collect();
-            d.emoji = crate::config::clean_emoji(&d.emoji).unwrap_or_default();
+            d.icon = crate::icons::clean(&d.icon);
             d.locked_minutes = d.locked_minutes.clamp(DAILY_LOCKED.0, DAILY_LOCKED.1);
             !d.name.is_empty()
         });
@@ -298,8 +298,9 @@ pub struct DailyLock {
     /// Names it in the saved lock state, which outlives renaming.
     pub id: u64,
     pub name: String,
-    /// Shown before the name; empty for none.
-    pub emoji: String,
+    /// The name of the icon shown before the name, from [`crate::icons`]; empty
+    /// for none.
+    pub icon: String,
     pub time: ClockTime,
     pub days: Days,
     /// Minutes the PC stays locked.
@@ -309,7 +310,8 @@ pub struct DailyLock {
 
 impl<'de> Deserialize<'de> for DailyLock {
     /// One whose time cannot be read locks on no day, for the reason a
-    /// [`DayLock`] is turned off.
+    /// [`DayLock`] is turned off. One saved with an emoji, before there were
+    /// icons, gets the icon that stands in for it.
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
@@ -317,6 +319,8 @@ impl<'de> Deserialize<'de> for DailyLock {
             id: u64,
             #[serde(default)]
             name: String,
+            #[serde(default)]
+            icon: Option<String>,
             #[serde(default)]
             emoji: String,
             #[serde(default)]
@@ -337,7 +341,7 @@ impl<'de> Deserialize<'de> for DailyLock {
         Ok(DailyLock {
             id: raw.id,
             name: raw.name,
-            emoji: raw.emoji,
+            icon: raw.icon.unwrap_or(raw.emoji),
             time: time.unwrap_or_default(),
             days: if time.is_some() { raw.days } else { Days(0) },
             locked_minutes: raw.locked_minutes,

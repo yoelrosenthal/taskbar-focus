@@ -40,55 +40,6 @@ fn default_sessions() -> u32 {
     4
 }
 
-/// The most characters an emoji can hold. One emoji can take several,
-/// joined into one picture or given a skin tone.
-pub const EMOJI_MAX: usize = 8;
-
-/// Whether `ch` can be part of an emoji: a pictograph, symbol or enclosed
-/// character Windows' emoji panel offers, a regional indicator or skin tone,
-/// or the joiners, selectors and keycap mark that combine them.
-pub fn is_emoji_part(ch: char) -> bool {
-    matches!(ch as u32,
-        0x1F000..=0x1FAFF
-            | 0x2190..=0x21FF
-            | 0x2300..=0x23FF
-            | 0x2460..=0x27BF
-            | 0x2934..=0x2935
-            | 0x2B00..=0x2BFF
-            | 0x00A9
-            | 0x00AE
-            | 0x203C
-            | 0x2049
-            | 0x2122
-            | 0x2139
-            | 0x3030
-            | 0x303D
-            | 0x3297
-            | 0x3299
-            | 0x200D
-            | 0x20E3
-            | 0xFE0F
-            | 0xE0020..=0xE007F)
-}
-
-/// Whether `ch` is the key of a keycap emoji such as 1️⃣, which is that key
-/// followed by a selector and the keycap mark.
-pub fn is_keycap_key(ch: char) -> bool {
-    matches!(ch, '0'..='9' | '#' | '*')
-}
-
-/// The emoji of `typed`, or `None` when it holds anything else or more than
-/// [`EMOJI_MAX`] characters.
-pub fn clean_emoji(typed: &str) -> Option<String> {
-    let typed = typed.trim();
-    let chars: Vec<char> = typed.chars().collect();
-    let keycap = |i: usize| {
-        is_keycap_key(chars[i]) && matches!(chars.get(i + 1), Some('\u{FE0F}' | '\u{20E3}'))
-    };
-    let emoji = (0..chars.len()).all(|i| is_emoji_part(chars[i]) || keycap(i));
-    (emoji && chars.len() <= EMOJI_MAX).then(|| typed.to_string())
-}
-
 impl Preset {
     pub fn duration_of(&self, phase: Phase) -> Duration {
         let mins = match phase {

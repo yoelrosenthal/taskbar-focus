@@ -229,7 +229,7 @@ pub enum Kind {
     Daily {
         locked: i64,
         name: String,
-        emoji: String,
+        icon: String,
     },
 }
 
@@ -247,12 +247,19 @@ impl Kind {
         matches!(self, Kind::OneOff { .. })
     }
 
-    /// A daily lock's name, after its emoji.
+    /// A daily lock's name.
     pub fn name(&self) -> Option<String> {
         match self {
-            Kind::Daily { name, emoji, .. } if emoji.is_empty() => Some(name.clone()),
-            Kind::Daily { name, emoji, .. } => Some(format!("{emoji} {name}")),
+            Kind::Daily { name, .. } => Some(name.clone()),
             _ => None,
+        }
+    }
+
+    /// The icon-font character of a daily lock's icon, empty for none.
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            Kind::Daily { icon, .. } => crate::icons::glyph(icon),
+            _ => "",
         }
     }
 }
@@ -262,10 +269,15 @@ impl Kind {
 pub struct Daily {
     /// The [`DailyLock`] it comes from.
     pub id: u64,
-    /// Its name and emoji as last seen, kept for when it has been deleted.
+    /// Its name and icon as last seen, kept for when it has been deleted.
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub emoji: String,
+    #[serde(
+        default,
+        alias = "emoji",
+        deserialize_with = "crate::icons::deserialize",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub icon: String,
 }
 
 /// What sets a one-off lock apart from an end-of-day lock.
@@ -353,7 +365,7 @@ impl Occurrence {
             daily: Some(Daily {
                 id: daily.id,
                 name: daily.name.clone(),
-                emoji: daily.emoji.clone(),
+                icon: daily.icon.clone(),
             }),
             ..Occurrence::new(day, settings)
         }
@@ -393,7 +405,7 @@ impl Occurrence {
             (None, Some(d)) => Kind::Daily {
                 locked,
                 name: d.name.clone(),
-                emoji: d.emoji.clone(),
+                icon: d.icon.clone(),
             },
             (None, None) => Kind::EndOfDay,
         }
