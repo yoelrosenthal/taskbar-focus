@@ -352,22 +352,33 @@ unsafe fn relayout(hwnd: HWND, st: &State) {
     );
 }
 
+/// Top of the row where a name is typed: in the middle of the buttons' space,
+/// whether they take one row or two.
+fn naming_top() -> i32 {
+    TILES_TOP + SHIFT.get() / 2
+}
+
 /// The box that picks the emoji, first in the row where a name is typed.
 fn emoji_rect() -> RECT {
-    rect(PAD, TILES_TOP + 9, PAD + 40, TILES_TOP + 41)
+    rect(PAD, naming_top() + 9, PAD + 40, naming_top() + 41)
 }
 
 /// The box a name is typed into, in place of the saved-lock row.
 fn name_box_rect() -> RECT {
-    rect(PAD + 48, TILES_TOP + 9, W - PAD - 112, TILES_TOP + 41)
+    rect(PAD + 48, naming_top() + 9, W - PAD - 112, naming_top() + 41)
 }
 
 fn name_save_rect() -> RECT {
-    rect(W - PAD - 104, TILES_TOP + 9, W - PAD - 40, TILES_TOP + 41)
+    rect(
+        W - PAD - 104,
+        naming_top() + 9,
+        W - PAD - 40,
+        naming_top() + 41,
+    )
 }
 
 fn name_cancel_rect() -> RECT {
-    rect(W - PAD - 32, TILES_TOP + 9, W - PAD, TILES_TOP + 41)
+    rect(W - PAD - 32, naming_top() + 9, W - PAD, naming_top() + 41)
 }
 
 const ROW_H: i32 = 32;
@@ -1295,6 +1306,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     k if k == VK_ESCAPE.0 => st.naming = None,
                     _ => return LRESULT(0),
                 }
+                relayout(hwnd, st);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
