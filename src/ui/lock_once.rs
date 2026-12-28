@@ -5,12 +5,19 @@
 //! keeps a nested message loop until the panel is answered, so the caller must
 //! ignore other lock commands until it returns.
 //!
+//! Saved locks sit in a row of buttons above the lengths. Pressing one sets
+//! that lock, "+ Save" keeps what the panel shows under a typed name, and a
+//! right-click renames, updates or deletes one. The caller gets the saved
+//! locks back however the panel closes, to store them.
+//!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
-//! length by one minute (five with Shift), Space switches Strict, Enter sets
-//! the lock and Escape closes the panel.
+//! length by one minute (five with Shift), Space switches Strict, 1 to 4 press
+//! a saved lock, Enter sets the lock and Escape closes the panel. While a name
+//! is typed, Enter keeps it and Escape drops it.
 
 use std::sync::Once;
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -23,13 +30,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::config::{SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_NAME_MAX};
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::format_when;
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
 const W: i32 = 400;
-const H: i32 = 428;
+const H: i32 = 492;
 const PAD: i32 = 24;
 /// How often the times in the summary are brought up to date, in ms.
 const REFRESH_MS: u32 = 5_000;
@@ -58,6 +66,27 @@ impl Default for Choice {
     }
 }
 
+/// What the panel was closed with.
+pub enum Action {
+    /// Set lock, with the lock as the panel shows it.
+    Set(Choice),
+    /// A saved lock's button, which sets that lock.
+    Saved(SavedLock),
+}
+
+/// How the panel was answered, and the saved locks as it leaves them.
+pub struct Outcome {
+    pub action: Option<Action>,
+    pub saved: Vec<SavedLock>,
+}
+
+/// A name being typed: for a new saved lock made from the panel, or the new
+/// name of the saved lock at `index`.
+struct Naming {
+    text: String,
+    index: Option<usize>,
+}
+
 /// The part of the panel the keyboard acts on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -75,21 +104,62 @@ enum Target {
     Strict,
     Cancel,
     Set,
+    /// The saved lock at this index.
+    Tile(usize),
+    /// "+ Save", which starts naming a new saved lock.
+    Add,
+    NameSave,
+    NameCancel,
 }
 
 struct State {
     choice: Choice,
     focus: Field,
     pressed: Option<Target>,
+    saved: Vec<SavedLock>,
+    naming: Option<Naming>,
     font_eyebrow: HFONT,
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
-    answer: *mut Option<Choice>,
+    font_tile: HFONT,
+    answer: *mut Option<Action>,
+    saved_out: *mut Vec<SavedLock>,
     finished: *mut bool,
 }
 
 impl State {
+    /// Keep the name being typed. A new saved lock with no name is called
+    /// after its lengths; an empty new name leaves the old one.
+    fn commit_name(&mut self) {
+        let Some(naming) = self.naming.take() else {
+            return;
+        };
+        let typed = naming.text.trim();
+        match naming.index {
+            Some(index) => {
+                if let Some(lock) = self.saved.get_mut(index) {
+                    if !typed.is_empty() {
+                        lock.name = typed.to_string();
+                    }
+                }
+            }
+            None if self.saved.len() < MAX_SAVED_LOCKS => {
+                let name = match typed.is_empty() {
+                    true => format!("{} \u{b7} {} min", self.choice.lead, self.choice.locked),
+                    false => typed.to_string(),
+                };
+                self.saved.push(SavedLock {
+                    name,
+                    lead_minutes: self.choice.lead,
+                    locked_minutes: self.choice.locked,
+                    strict: self.choice.strict,
+                });
+            }
+            None => {}
+        }
+    }
+
     fn change(&mut self, field: Field, by: i64) {
         let (value, (low, high)) = match field {
             Field::Lead => (&mut self.choice.lead, ONE_OFF_LEAD),
@@ -138,10 +208,41 @@ fn c(v: (u8, u8, u8)) -> COLORREF {
 /// Top of the row holding a field's label and its stepper or switch.
 fn row_top(field: Field) -> i32 {
     match field {
-        Field::Lead => 74,
-        Field::Locked => 158,
-        Field::Strict => 242,
+        Field::Lead => 138,
+        Field::Locked => 222,
+        Field::Strict => 306,
     }
+}
+
+/// Top of the row of saved locks, under the title.
+const TILES_TOP: i32 = 74;
+const TILE_H: i32 = 50;
+const TILE_GAP: i32 = 8;
+
+/// How many buttons the saved-lock row holds: one per saved lock, and
+/// "+ Save" while there is room for another.
+fn tile_count(saved: usize) -> usize {
+    saved + usize::from(saved < MAX_SAVED_LOCKS)
+}
+
+fn tile_rect(index: usize, count: usize) -> RECT {
+    let n = count.max(1) as i32;
+    let width = (W - 2 * PAD - TILE_GAP * (n - 1)) / n;
+    let left = PAD + index as i32 * (width + TILE_GAP);
+    rect(left, TILES_TOP, left + width, TILES_TOP + TILE_H)
+}
+
+/// The box a name is typed into, in place of the saved-lock row.
+fn name_box_rect() -> RECT {
+    rect(PAD + 52, TILES_TOP + 9, W - PAD - 112, TILES_TOP + 41)
+}
+
+fn name_save_rect() -> RECT {
+    rect(W - PAD - 104, TILES_TOP + 9, W - PAD - 40, TILES_TOP + 41)
+}
+
+fn name_cancel_rect() -> RECT {
+    rect(W - PAD - 32, TILES_TOP + 9, W - PAD, TILES_TOP + 41)
 }
 
 const ROW_H: i32 = 32;
@@ -202,7 +303,25 @@ fn hit(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
-fn target_at(x: i32, y: i32) -> Option<Target> {
+fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
+    if st.naming.is_some() {
+        if hit(name_save_rect(), x, y) {
+            return Some(Target::NameSave);
+        }
+        if hit(name_cancel_rect(), x, y) {
+            return Some(Target::NameCancel);
+        }
+    } else {
+        let count = tile_count(st.saved.len());
+        for i in 0..count {
+            if hit(tile_rect(i, count), x, y) {
+                return Some(match i < st.saved.len() {
+                    true => Target::Tile(i),
+                    false => Target::Add,
+                });
+            }
+        }
+    }
     for field in [Field::Lead, Field::Locked] {
         if hit(less_rect(field), x, y) {
             return Some(Target::Less(field));
@@ -294,16 +413,28 @@ pub fn is_open() -> bool {
     !OPEN.get().is_invalid()
 }
 
-/// Ask for a one-off lock, starting from `start`. `None` when the panel was
-/// closed without setting one.
-pub fn ask(owner: HWND, start: Choice) -> Option<Choice> {
+/// Ask for a one-off lock, starting from `start` and offering the `saved`
+/// locks. The outcome's action is `None` when the panel was closed without
+/// setting one.
+pub fn ask(owner: HWND, start: Choice, saved: Vec<SavedLock>) -> Outcome {
     register();
+    let mut out = Outcome {
+        action: None,
+        saved,
+    };
     unsafe {
+        run(owner, start, &mut out);
+    }
+    out
+}
+
+/// Show the panel and wait for it to close, leaving its answer in `out`.
+unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
+    {
         let instance = GetModuleHandleW(None).ok()?;
         let work = crate::ui::alert::monitor_work(owner);
         let x = work.left + ((work.right - work.left) - W) / 2;
         let y = work.top + ((work.bottom - work.top) - H) / 2;
-        let mut answer = None;
         let mut finished = false;
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -335,11 +466,15 @@ pub fn ask(owner: HWND, start: Choice) -> Option<Choice> {
             },
             focus: Field::Lead,
             pressed: None,
+            saved: std::mem::take(&mut out.saved),
+            naming: None,
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(24, FW_SEMIBOLD.0 as i32),
             font_body: make_font(15, FW_NORMAL.0 as i32),
             font_small: make_font(13, FW_NORMAL.0 as i32),
-            answer: &mut answer,
+            font_tile: make_font(14, FW_SEMIBOLD.0 as i32),
+            answer: &mut out.action,
+            saved_out: &mut out.saved,
             finished: &mut finished,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -363,7 +498,7 @@ pub fn ask(owner: HWND, start: Choice) -> Option<Choice> {
             }
         }
         OPEN.set(HWND::default());
-        answer
+        Some(())
     }
 }
 
@@ -489,6 +624,142 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
     }
 }
 
+/// The row of saved locks, or the box their name is typed into.
+unsafe fn paint_tiles(hdc: HDC, st: &State) {
+    let clipped = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0);
+    if let Some(naming) = &st.naming {
+        text(
+            hdc,
+            "Name",
+            rect(PAD, TILES_TOP, PAD + 50, TILES_TOP + TILE_H),
+            st.font_body,
+            c(INK),
+            ONE_LINE,
+        );
+        let field = name_box_rect();
+        fill_round(hdc, field, c(SUNKEN), c(FOCUS), 8);
+        let inner = rect(field.left + 10, field.top, field.right - 8, field.bottom);
+        match naming.text.is_empty() {
+            true => {
+                text(hdc, "|", inner, st.font_body, c(INK), ONE_LINE);
+                let hint = rect(inner.left + 6, inner.top, inner.right, inner.bottom);
+                text(hdc, "e.g. Stretch", hint, st.font_body, c(FAINT), clipped);
+            }
+            false => {
+                let typed = format!("{}|", naming.text);
+                let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_PATH_ELLIPSIS.0);
+                text(hdc, &typed, inner, st.font_body, c(INK), flags);
+            }
+        }
+        let save_fill = match st.pressed == Some(Target::NameSave) {
+            true => rgb(0xC4, 0x46, 0x32),
+            false => c(ACCENT),
+        };
+        fill_round(hdc, name_save_rect(), save_fill, save_fill, 8);
+        let save = rgb(0xFF, 0xFF, 0xFF);
+        text(hdc, "Save", name_save_rect(), st.font_body, save, CENTRED);
+        let close_fill = match st.pressed == Some(Target::NameCancel) {
+            true => c(EDGE),
+            false => c(RAISED),
+        };
+        fill_round(hdc, name_cancel_rect(), close_fill, close_fill, 8);
+        text(
+            hdc,
+            "\u{2715}",
+            name_cancel_rect(),
+            st.font_small,
+            c(INK),
+            CENTRED,
+        );
+        return;
+    }
+    let count = tile_count(st.saved.len());
+    for i in 0..count {
+        let rc = tile_rect(i, count);
+        match st.saved.get(i) {
+            Some(lock) => {
+                let fill = match st.pressed == Some(Target::Tile(i)) {
+                    true => c(EDGE),
+                    false => c(RAISED),
+                };
+                fill_round(hdc, rc, fill, fill, 10);
+                let name = rect(rc.left + 10, rc.top + 6, rc.right - 8, rc.top + 26);
+                text(hdc, &lock.name, name, st.font_tile, c(INK), clipped);
+                let lengths = format!(
+                    "in {} \u{b7} {} min",
+                    lock.lead_minutes, lock.locked_minutes
+                );
+                let ink = if lock.strict { c(ACCENT) } else { c(DIM) };
+                let line = rect(rc.left + 10, rc.top + 26, rc.right - 8, rc.bottom - 6);
+                text(hdc, &lengths, line, st.font_small, ink, clipped);
+            }
+            None => {
+                let fill = match st.pressed == Some(Target::Add) {
+                    true => c(RAISED),
+                    false => c(BG),
+                };
+                fill_round(hdc, rc, fill, c(EDGE), 10);
+                let label = match st.saved.is_empty() {
+                    true => "+ Save these as a button",
+                    false => "+ Save",
+                };
+                text(hdc, label, rc, st.font_body, c(DIM), CENTRED);
+            }
+        }
+    }
+}
+
+/// The menu of a saved lock's button: rename, update to what the panel shows,
+/// or delete it.
+unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) {
+    const RENAME: usize = 1;
+    const UPDATE: usize = 2;
+    const DELETE: usize = 3;
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, RENAME, wide("Rename...").as_pcwstr());
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        UPDATE,
+        wide("Update to what's shown").as_pcwstr(),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, DELETE, wide("Delete").as_pcwstr());
+    let mut pt = POINT { x, y };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let chosen = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        None,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    match chosen.0 as usize {
+        RENAME => {
+            st.naming = Some(Naming {
+                text: st.saved[index].name.clone(),
+                index: Some(index),
+            })
+        }
+        UPDATE => {
+            let lock = &mut st.saved[index];
+            lock.lead_minutes = st.choice.lead;
+            lock.locked_minutes = st.choice.locked;
+            lock.strict = st.choice.strict;
+        }
+        DELETE => {
+            st.saved.remove(index);
+        }
+        _ => {}
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
 unsafe fn paint(hwnd: HWND, st: &State) {
     let mut ps = PAINTSTRUCT::default();
     let screen = BeginPaint(hwnd, &mut ps);
@@ -520,6 +791,7 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         ONE_LINE,
     );
 
+    paint_tiles(hdc, st);
     paint_stepper(hdc, st, Field::Lead, "Lock in");
     paint_stepper(hdc, st, Field::Locked, "Keep locked for");
 
@@ -623,7 +895,7 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn finish(hwnd: HWND, answer: Option<Choice>) {
+unsafe fn finish(hwnd: HWND, answer: Option<Action>) {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
     if !ptr.is_null() {
         *(*ptr).answer = answer;
@@ -657,7 +929,19 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
             st.choice.strict = !st.choice.strict;
         }
         Target::Cancel => return finish(hwnd, None),
-        Target::Set => return finish(hwnd, Some(st.choice)),
+        Target::Set => return finish(hwnd, Some(Action::Set(st.choice))),
+        Target::Tile(index) => {
+            let lock = st.saved[index].clone();
+            return finish(hwnd, Some(Action::Saved(lock)));
+        }
+        Target::Add => {
+            st.naming = Some(Naming {
+                text: String::new(),
+                index: None,
+            })
+        }
+        Target::NameSave => st.commit_name(),
+        Target::NameCancel => st.naming = None,
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
@@ -680,7 +964,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = point(lparam);
-            st.pressed = target_at(x, y);
+            st.pressed = target_at(st, x, y);
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -688,11 +972,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = point(lparam);
             let was = st.pressed.take();
             match was {
-                Some(t) if target_at(x, y) == Some(t) => press(hwnd, st, t),
+                Some(t) if target_at(st, x, y) == Some(t) => press(hwnd, st, t),
                 _ => {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = point(lparam);
+            if let Some(Target::Tile(index)) = target_at(st, x, y) {
+                tile_menu(hwnd, st, index, x, y);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let Some(naming) = st.naming.as_mut() else {
+                return LRESULT(0);
+            };
+            match char::from_u32(wparam.0 as u32) {
+                Some('\u{8}') => {
+                    naming.text.pop();
+                }
+                Some(ch)
+                    if !ch.is_control() && naming.text.chars().count() < SAVED_LOCK_NAME_MAX =>
+                {
+                    naming.text.push(ch)
+                }
+                _ => return LRESULT(0),
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -713,6 +1022,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let key = wparam.0 as u16;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let step = if shift { 5 } else { 1 };
+            if st.naming.is_some() {
+                match key {
+                    k if k == VK_RETURN.0 => st.commit_name(),
+                    k if k == VK_ESCAPE.0 => st.naming = None,
+                    _ => return LRESULT(0),
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
             match key {
                 k if k == VK_ESCAPE.0 => {
                     finish(hwnd, None);
@@ -720,7 +1038,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 k if k == VK_RETURN.0 => {
                     let choice = st.choice;
-                    finish(hwnd, Some(choice));
+                    finish(hwnd, Some(Action::Set(choice)));
+                    return LRESULT(0);
+                }
+                k if (u16::from(b'1')..=u16::from(b'4')).contains(&k) => {
+                    let index = usize::from(k - u16::from(b'1'));
+                    if let Some(lock) = st.saved.get(index).cloned() {
+                        finish(hwnd, Some(Action::Saved(lock)));
+                    }
                     return LRESULT(0);
                 }
                 k if k == VK_TAB.0 => {
@@ -742,9 +1067,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let st = Box::from_raw(ptr);
+            let mut st = Box::from_raw(ptr);
+            *st.saved_out = std::mem::take(&mut st.saved);
             *st.finished = true;
-            for font in [st.font_eyebrow, st.font_title, st.font_body, st.font_small] {
+            for font in [
+                st.font_eyebrow,
+                st.font_title,
+                st.font_body,
+                st.font_small,
+                st.font_tile,
+            ] {
                 let _ = DeleteObject(font.into());
             }
             LRESULT(0)

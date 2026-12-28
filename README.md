@@ -120,6 +120,20 @@ minutes ahead can't be cancelled.
 A one-off lock doesn't change your end-of-day locks. Setting a new one replaces
 the one already set, until 5 minutes before it.
 
+#### Saved locks
+
+Locks you set often can be kept as buttons. In the **Lock in...** panel, set the
+lengths, press **+ Save** and type a name. The button then sets that lock with
+one press, and it also appears in the tray menu under **Lock in...**. Keys 1 to
+4 press the buttons while the panel is open.
+
+Right-click a button to rename it, update it to what the panel shows, or delete
+it. You can also edit them under **Saved locks** on the PC lock page of
+Settings; clear a name there to remove that lock. There is room for four.
+
+A saved lock that couldn't be cancelled once set, because it locks within 5
+minutes, or that is strict, asks before it is set.
+
 ## Shortcuts
 
 | Action | Default |

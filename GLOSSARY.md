@@ -21,6 +21,12 @@ period, that happens once. Its cutoff is 5 minutes before its lock time, and
 skipping it cancels it. At most one is set at a time.
 _Avoid_: Timed lock, lock timer, manual lock
 
+**Saved lock**:
+A named one-off lock kept as a button, so it can be set again with one press:
+how soon it locks, how long it stays locked, and whether it is strict. Up to
+four are kept in the configuration.
+_Avoid_: Lock preset, favourite, quick lock
+
 **Lock time**:
 The local time of day at which a PC lock is due.
 _Avoid_: End time, deadline

@@ -40,6 +40,62 @@ fn default_sessions() -> u32 {
     4
 }
 
+/// A one-off lock kept under a name, set again with one press from the lock
+/// panel or the tray menu.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedLock {
+    pub name: String,
+    /// Minutes until the PC locks.
+    pub lead_minutes: i64,
+    /// Minutes the PC stays locked.
+    pub locked_minutes: i64,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+/// The most saved locks there can be: as many as fit across the lock panel.
+pub const MAX_SAVED_LOCKS: usize = 4;
+/// The longest name a saved lock can have, in characters.
+pub const SAVED_LOCK_NAME_MAX: usize = 20;
+
+impl SavedLock {
+    /// Whether setting it needs a second thought: it either can't be
+    /// cancelled once set, being due within the cutoff, or it is strict.
+    pub fn needs_confirming(&self) -> bool {
+        self.strict || self.lead_minutes * 60_000 <= crate::lock::ONE_OFF_CUTOFF
+    }
+}
+
+fn default_saved_locks() -> Vec<SavedLock> {
+    vec![
+        SavedLock {
+            name: "Rest eyes".into(),
+            lead_minutes: 1,
+            locked_minutes: 2,
+            strict: false,
+        },
+        SavedLock {
+            name: "Lunch".into(),
+            lead_minutes: 10,
+            locked_minutes: 30,
+            strict: false,
+        },
+    ]
+}
+
+/// Saved locks as the app can use them: named, within the one-off ranges and
+/// no more than [`MAX_SAVED_LOCKS`], whatever a hand-edited file says.
+pub fn clean_saved_locks(locks: &mut Vec<SavedLock>) {
+    let (lead, locked) = (crate::lock::ONE_OFF_LEAD, crate::lock::ONE_OFF_LOCKED);
+    locks.retain_mut(|l| {
+        l.name = l.name.trim().chars().take(SAVED_LOCK_NAME_MAX).collect();
+        l.lead_minutes = l.lead_minutes.clamp(lead.0, lead.1);
+        l.locked_minutes = l.locked_minutes.clamp(locked.0, locked.1);
+        !l.name.is_empty()
+    });
+    locks.truncate(MAX_SAVED_LOCKS);
+}
+
 impl Preset {
     pub fn duration_of(&self, phase: Phase) -> Duration {
         let mins = match phase {
@@ -472,6 +528,7 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub shortcuts: Shortcuts,
     pub lock: LockSettings,
+    pub saved_locks: Vec<SavedLock>,
 }
 
 impl Default for Config {
@@ -488,6 +545,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             shortcuts: Shortcuts::default(),
             lock: LockSettings::default(),
+            saved_locks: default_saved_locks(),
         }
     }
 }
@@ -559,6 +617,7 @@ impl Config {
                     c.presets = default_presets();
                 }
                 c.lock.clamp();
+                clean_saved_locks(&mut c.saved_locks);
                 (c, false)
             }
             Err(e) => {

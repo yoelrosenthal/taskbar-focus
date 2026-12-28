@@ -76,6 +76,8 @@ const ID_LOCK_SKIP: usize = 1011;
 const ID_LOCK_SKIP_LATE: usize = 1012;
 const ID_LOCK_END: usize = 1013;
 const ID_LOCK_ONCE: usize = 1015;
+/// Setting a saved lock from the tray menu: this plus its index.
+const ID_SAVED_LOCK: usize = 1050;
 /// The menu's first line, which names the app and its state. It is not
 /// disabled, because Windows would then grey out the app icon beside it, and
 /// choosing it does nothing.
@@ -963,19 +965,74 @@ impl App {
             return;
         }
         self.set_interactive(false);
-        let chosen = crate::ui::lock_once::ask(self.hwnd, self.lock_once_choice);
+        let saved = self.orch.config.saved_locks.clone();
+        let outcome = crate::ui::lock_once::ask(self.hwnd, self.lock_once_choice, saved);
         self.set_interactive(true);
-        let Some(choice) = chosen else {
+        self.keep_saved_locks(outcome.saved);
+        match outcome.action {
+            None => {}
+            Some(crate::ui::lock_once::Action::Set(choice)) => {
+                self.lock_once_choice = crate::ui::lock_once::Choice {
+                    strict: false,
+                    ..choice
+                };
+                let events = self
+                    .orch
+                    .lock_once(choice.lead, choice.locked, choice.strict);
+                self.apply_events(events);
+            }
+            Some(crate::ui::lock_once::Action::Saved(lock)) => self.set_saved_lock(&lock),
+        }
+    }
+
+    /// Store the saved locks as the lock panel left them, if it changed them,
+    /// and show the change in an open Settings window.
+    fn keep_saved_locks(&mut self, saved: Vec<crate::config::SavedLock>) {
+        if saved == self.orch.config.saved_locks {
             return;
-        };
-        self.lock_once_choice = crate::ui::lock_once::Choice {
-            strict: false,
-            ..choice
-        };
+        }
+        self.orch.config.saved_locks = saved;
+        let _ = self.orch.config.save();
+        if let Some(settings) = self.settings_hwnd {
+            crate::ui::settings::show_saved_locks(settings, &self.orch.config.saved_locks);
+        }
+    }
+
+    /// Set a saved lock, asking first when it could not be taken back.
+    fn set_saved_lock(&mut self, lock: &crate::config::SavedLock) {
+        if lock.needs_confirming() && !self.confirm_saved_lock(lock) {
+            return;
+        }
         let events = self
             .orch
-            .lock_once(choice.lead, choice.locked, choice.strict);
+            .lock_once(lock.lead_minutes, lock.locked_minutes, lock.strict);
         self.apply_events(events);
+    }
+
+    fn confirm_saved_lock(&mut self, lock: &crate::config::SavedLock) -> bool {
+        let fixed = lock.lead_minutes * 60_000 <= crate::lock::ONE_OFF_CUTOFF;
+        let body = match (fixed, lock.strict) {
+            (true, true) => "It can't be cancelled once set, and Exit is refused until it unlocks.",
+            (true, false) => "It can't be cancelled once set.",
+            (false, _) => {
+                "It's strict: once it can no longer be cancelled, Exit is refused until it unlocks."
+            }
+        };
+        let minutes = |m: i64| match m {
+            1 => "1 minute".to_string(),
+            _ => format!("{m} minutes"),
+        };
+        self.ask(&crate::ui::confirm::Question {
+            eyebrow: "PC LOCK",
+            title: &format!(
+                "Lock the PC in {} for {}?",
+                minutes(lock.lead_minutes),
+                minutes(lock.locked_minutes)
+            ),
+            body,
+            keep: "Not now",
+            action: "Set lock",
+        })
     }
 
     /// Skipping a strict lock is confirmed first.
@@ -1108,6 +1165,21 @@ impl App {
             glyph::LOCK,
             letter(&keys.menu.lock_in),
         );
+        for (i, lock) in self.orch.config.saved_locks.iter().enumerate() {
+            let label = format!(
+                "{}\tin {} \u{b7} {} min",
+                plain(&lock.name),
+                lock.lead_minutes,
+                lock.locked_minutes
+            );
+            lines.line(
+                MF_STRING,
+                ID_SAVED_LOCK + i,
+                &label,
+                glyph::SAVED_LOCK,
+                None,
+            );
+        }
         match self.orch.lock_status() {
             Status::Open {
                 key,
@@ -1612,6 +1684,11 @@ impl App {
             ID_LOCK_POSTPONE | ID_LOCK_SKIP | ID_LOCK_SKIP_LATE | ID_LOCK_END | ID_LOCK_ONCE => {
                 self.run_lock_action(id, self.menu_lock_key)
             }
+            n if (ID_SAVED_LOCK..ID_SAVED_LOCK + crate::config::MAX_SAVED_LOCKS).contains(&n) => {
+                if let Some(lock) = self.orch.config.saved_locks.get(n - ID_SAVED_LOCK).cloned() {
+                    self.set_saved_lock(&lock);
+                }
+            }
             n if n > ID_LOCK_POSTPONE_BY && n < ID_PRESET_BASE => {
                 let minutes = (n - ID_LOCK_POSTPONE_BY) as i64;
                 let events = self.orch.postpone_lock(self.menu_lock_key, Some(minutes));
@@ -1850,6 +1927,7 @@ mod glyph {
     pub const QUIET: &str = "\u{E708}";
     pub const LOCK: &str = "\u{E72E}";
     pub const UNLOCK: &str = "\u{E785}";
+    pub const SAVED_LOCK: &str = "";
     pub const POSTPONE: &str = "\u{E823}";
     pub const SKIP_LOCK: &str = "\u{E711}";
     pub const WINDOW: &str = "\u{E7F4}";
