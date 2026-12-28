@@ -10,6 +10,20 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.11.0] - 2026-12-28
+
+### Added
+
+- daily PC locks, and saved lock buttons removed
+
+### Fixed
+
+- Shift with an arrow moves one weekday, not back two
+- act on review of the daily locks pull request
+- daily lock title no longer clipped, clearer next-lock wording
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.10.0...v0.11.0
+
 ## [0.10.0] - 2026-12-28
 
 ### Added
