@@ -11,9 +11,9 @@
 //! locks back however the panel closes, to store them.
 //!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
-//! length by one minute (five with Shift), Space switches Strict, 1 to 4 press
-//! a saved lock, Enter sets the lock and Escape closes the panel. While a name
-//! is typed, Enter keeps it and Escape drops it.
+//! length by one minute (five with Shift), Space switches Strict, Enter sets
+//! the lock and Escape closes the panel. While a name is typed, Enter keeps it
+//! and Escape drops it.
 
 use std::sync::Once;
 
@@ -685,10 +685,13 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 fill_round(hdc, rc, fill, fill, 10);
                 let name = rect(rc.left + 10, rc.top + 6, rc.right - 8, rc.top + 26);
                 text(hdc, &lock.name, name, st.font_tile, c(INK), clipped);
-                let lengths = format!(
-                    "in {} \u{b7} {} min",
-                    lock.lead_minutes, lock.locked_minutes
-                );
+                let lengths = match count < MAX_SAVED_LOCKS {
+                    true => format!(
+                        "in {} \u{b7} {} min",
+                        lock.lead_minutes, lock.locked_minutes
+                    ),
+                    false => format!("{}m \u{b7} {}m", lock.lead_minutes, lock.locked_minutes),
+                };
                 let ink = if lock.strict { c(ACCENT) } else { c(DIM) };
                 let line = rect(rc.left + 10, rc.top + 26, rc.right - 8, rc.bottom - 6);
                 text(hdc, &lengths, line, st.font_small, ink, clipped);
@@ -1039,13 +1042,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 k if k == VK_RETURN.0 => {
                     let choice = st.choice;
                     finish(hwnd, Some(Action::Set(choice)));
-                    return LRESULT(0);
-                }
-                k if (u16::from(b'1')..=u16::from(b'4')).contains(&k) => {
-                    let index = usize::from(k - u16::from(b'1'));
-                    if let Some(lock) = st.saved.get(index).cloned() {
-                        finish(hwnd, Some(Action::Saved(lock)));
-                    }
                     return LRESULT(0);
                 }
                 k if k == VK_TAB.0 => {

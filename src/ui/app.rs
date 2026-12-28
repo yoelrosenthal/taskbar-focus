@@ -965,10 +965,13 @@ impl App {
             return;
         }
         self.set_interactive(false);
-        let saved = self.orch.config.saved_locks.clone();
-        let outcome = crate::ui::lock_once::ask(self.hwnd, self.lock_once_choice, saved);
+        let opened_with = self.orch.config.saved_locks.clone();
+        let outcome =
+            crate::ui::lock_once::ask(self.hwnd, self.lock_once_choice, opened_with.clone());
         self.set_interactive(true);
-        self.keep_saved_locks(outcome.saved);
+        if outcome.saved != opened_with {
+            self.keep_saved_locks(outcome.saved);
+        }
         match outcome.action {
             None => {}
             Some(crate::ui::lock_once::Action::Set(choice)) => {
@@ -985,12 +988,9 @@ impl App {
         }
     }
 
-    /// Store the saved locks as the lock panel left them, if it changed them,
-    /// and show the change in an open Settings window.
+    /// Store the saved locks the lock panel changed, and show the change in an
+    /// open Settings window.
     fn keep_saved_locks(&mut self, saved: Vec<crate::config::SavedLock>) {
-        if saved == self.orch.config.saved_locks {
-            return;
-        }
         self.orch.config.saved_locks = saved;
         let _ = self.orch.config.save();
         if let Some(settings) = self.settings_hwnd {
@@ -1424,7 +1424,7 @@ impl App {
     /// nothing. Each line's own key, set on the Hotkeys page, is shown there
     /// too and handled in [`Self::menu_key`].
     pub fn show_menu(&mut self) {
-        if crate::ui::confirm::is_open() {
+        if crate::ui::confirm::is_open() || crate::ui::lock_once::is_open() {
             return;
         }
         unsafe {

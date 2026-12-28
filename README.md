@@ -124,8 +124,7 @@ the one already set, until 5 minutes before it.
 
 Locks you set often can be kept as buttons. In the **Lock in...** panel, set the
 lengths, press **+ Save** and type a name. The button then sets that lock with
-one press, and it also appears in the tray menu under **Lock in...**. Keys 1 to
-4 press the buttons while the panel is open.
+one press, and it also appears in the tray menu under **Lock in...**.
 
 Right-click a button to rename it, update it to what the panel shows, or delete
 it. You can also edit them under **Saved locks** on the PC lock page of
