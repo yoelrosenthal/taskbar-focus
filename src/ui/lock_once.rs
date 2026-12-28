@@ -384,7 +384,7 @@ fn summary(choice: Choice, now: i64) -> (String, String) {
         false => "Can't be cancelled once set.".into(),
     };
     let second = match choice.strict {
-        true => format!("{cancel} Strict: no Exit."),
+        true => format!("{cancel} Strict: can't exit."),
         false => cancel,
     };
     (first, second)
@@ -534,7 +534,7 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     );
     text(
         hdc,
-        "no Exit, and no ending it early",
+        "Can't exit the app or end the lock early",
         rect(PAD + 52, top, W - PAD - 52, top + ROW_H),
         st.font_small,
         c(DIM),
