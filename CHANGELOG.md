@@ -10,6 +10,20 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.12.0] - 2026-12-28
+
+### Added
+
+- searchable icons for daily locks, and a name field that takes paste
+
+### Fixed
+
+- lock panel never outlives its message loop, and icons match on Windows 10
+- act on review of the daily lock icons
+- hover card no longer crashes on a lock later today
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.11.0...v0.12.0
+
 ## [0.11.0] - 2026-12-28
 
 ### Added
