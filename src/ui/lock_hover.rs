@@ -550,15 +550,7 @@ fn stretch_at(line: &Timeline, x: i32) -> Option<usize> {
 unsafe fn fill_button(hdc: HDC, rc: RECT, part: RECT, colour: COLORREF) {
     let saved = SaveDC(hdc);
     IntersectClipRect(hdc, part.left, part.top, part.right, part.bottom);
-    let brush = CreateSolidBrush(colour);
-    let pen = CreatePen(PS_SOLID, 1, colour);
-    let old_brush = SelectObject(hdc, brush.into());
-    let old_pen = SelectObject(hdc, pen.into());
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
+    crate::ui::fluent::round_rect(hdc, rc, c(BG), colour, colour, 8);
     let _ = RestoreDC(hdc, saved);
 }
 

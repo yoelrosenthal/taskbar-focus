@@ -131,6 +131,36 @@ pub unsafe fn smooth(hdc: HDC, area: RECT, background: u32, shapes: &[Shape]) {
     let _ = DeleteDC(big);
 }
 
+/// A colour as [`Shape`] takes it, `0xRRGGBB`.
+pub fn hex(colour: COLORREF) -> u32 {
+    let bgr = colour.0;
+    ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF)
+}
+
+/// A rounded rectangle filled with `fill`, its corners smoothed into
+/// `behind`, with a one-pixel edge when `edge` differs from `fill`. `round` is
+/// the width of the corners' curve, as for `RoundRect`. It keeps to the
+/// clipping region of `hdc`.
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+pub unsafe fn round_rect(
+    hdc: HDC,
+    rc: RECT,
+    behind: COLORREF,
+    fill: COLORREF,
+    edge: COLORREF,
+    round: i32,
+) {
+    let shape = Shape::Rounded {
+        rect: rc,
+        radius: round / 2,
+        fill: hex(fill),
+        edge: (edge != fill).then(|| hex(edge)),
+    };
+    smooth(hdc, rc, hex(behind), &[shape]);
+}
+
 pub const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,

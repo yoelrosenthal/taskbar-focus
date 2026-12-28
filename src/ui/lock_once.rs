@@ -39,7 +39,7 @@ use crate::config::{
 };
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
 use crate::os::localtime::format_when;
-use crate::ui::fluent::{self, Shape};
+use crate::ui::fluent::{self, hex, Shape};
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
@@ -688,19 +688,7 @@ unsafe fn fill_round_on(
     edge: COLORREF,
     round: i32,
 ) {
-    let shape = Shape::Rounded {
-        rect: rc,
-        radius: round / 2,
-        fill: hex(fill),
-        edge: (edge != fill).then(|| hex(edge)),
-    };
-    fluent::smooth(hdc, rc, hex(behind), &[shape]);
-}
-
-/// A colour as [`fluent`] takes it, `0xRRGGBB`.
-fn hex(colour: COLORREF) -> u32 {
-    let bgr = colour.0;
-    ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF)
+    fluent::round_rect(hdc, rc, behind, fill, edge, round);
 }
 
 unsafe fn text(
