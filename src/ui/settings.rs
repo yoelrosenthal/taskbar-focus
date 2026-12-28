@@ -2445,7 +2445,8 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
             &fluent::switch(x, y, on, look, st.accent),
         );
         let day_switch = (ID_LOCK_DAY..ID_LOCK_DAY + 7).contains(&id);
-        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id);
+        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id)
+            || (ID_SAVED_STRICT..ID_SAVED_STRICT + MAX_SAVED_LOCKS).contains(&id);
         if !day_switch {
             if !strict {
                 label = if on { "On" } else { "Off" }.encode_utf16().collect();

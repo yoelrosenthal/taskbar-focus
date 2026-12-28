@@ -1018,16 +1018,11 @@ impl App {
                 "It's strict: once it can no longer be cancelled, Exit is refused until it unlocks."
             }
         };
-        let minutes = |m: i64| match m {
-            1 => "1 minute".to_string(),
-            _ => format!("{m} minutes"),
-        };
         self.ask(&crate::ui::confirm::Question {
             eyebrow: "PC LOCK",
             title: &format!(
-                "Lock the PC in {} for {}?",
-                minutes(lock.lead_minutes),
-                minutes(lock.locked_minutes)
+                "Lock in {} min for {} min?",
+                lock.lead_minutes, lock.locked_minutes
             ),
             body,
             keep: "Not now",
@@ -1927,7 +1922,7 @@ mod glyph {
     pub const QUIET: &str = "\u{E708}";
     pub const LOCK: &str = "\u{E72E}";
     pub const UNLOCK: &str = "\u{E785}";
-    pub const SAVED_LOCK: &str = "";
+    pub const SAVED_LOCK: &str = "\u{E734}";
     pub const POSTPONE: &str = "\u{E823}";
     pub const SKIP_LOCK: &str = "\u{E711}";
     pub const WINDOW: &str = "\u{E7F4}";

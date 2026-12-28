@@ -36,8 +36,8 @@ use crate::os::localtime::format_when;
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
-const W: i32 = 400;
-const H: i32 = 492;
+const W: i32 = 440;
+const H: i32 = 498;
 const PAD: i32 = 24;
 /// How often the times in the summary are brought up to date, in ms.
 const REFRESH_MS: u32 = 5_000;
@@ -208,14 +208,14 @@ fn c(v: (u8, u8, u8)) -> COLORREF {
 /// Top of the row holding a field's label and its stepper or switch.
 fn row_top(field: Field) -> i32 {
     match field {
-        Field::Lead => 138,
-        Field::Locked => 222,
-        Field::Strict => 306,
+        Field::Lead => 144,
+        Field::Locked => 228,
+        Field::Strict => 312,
     }
 }
 
 /// Top of the row of saved locks, under the title.
-const TILES_TOP: i32 = 74;
+const TILES_TOP: i32 = 80;
 const TILE_H: i32 = 50;
 const TILE_GAP: i32 = 8;
 
@@ -683,17 +683,21 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                     false => c(RAISED),
                 };
                 fill_round(hdc, rc, fill, fill, 10);
-                let name = rect(rc.left + 10, rc.top + 6, rc.right - 8, rc.top + 26);
+                let name = rect(rc.left + 8, rc.top + 6, rc.right - 6, rc.top + 26);
                 text(hdc, &lock.name, name, st.font_tile, c(INK), clipped);
                 let lengths = match count < MAX_SAVED_LOCKS {
                     true => format!(
                         "in {} \u{b7} {} min",
                         lock.lead_minutes, lock.locked_minutes
                     ),
-                    false => format!("{}m \u{b7} {}m", lock.lead_minutes, lock.locked_minutes),
+                    false => format!(
+                        "{} \u{b7} {}",
+                        short_minutes(lock.lead_minutes),
+                        short_minutes(lock.locked_minutes)
+                    ),
                 };
                 let ink = if lock.strict { c(ACCENT) } else { c(DIM) };
-                let line = rect(rc.left + 10, rc.top + 26, rc.right - 8, rc.bottom - 6);
+                let line = rect(rc.left + 8, rc.top + 26, rc.right - 6, rc.bottom - 6);
                 text(hdc, &lengths, line, st.font_small, ink, clipped);
             }
             None => {
@@ -709,6 +713,15 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 text(hdc, label, rc, st.font_body, c(DIM), CENTRED);
             }
         }
+    }
+}
+
+/// Minutes as a full row of buttons says them: "45m", "12h", "1h30m".
+fn short_minutes(minutes: i64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h{m}m"),
     }
 }
 

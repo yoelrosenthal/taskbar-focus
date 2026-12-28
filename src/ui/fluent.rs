@@ -373,8 +373,11 @@ pub fn set_face(lf: &mut LOGFONTW, name: &str) {
 ///
 /// Menus keep the bitmap they are given, so each glyph and colour is drawn
 /// once and kept for the life of the process. A failed drawing is not kept,
-/// so the next menu tries again.
+/// so the next menu tries again. An empty glyph has no bitmap.
 pub fn glyph_bitmap(glyph: &str, colour: u32) -> HBITMAP {
+    if glyph.is_empty() {
+        return HBITMAP::default();
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     static CACHE: Mutex<Option<HashMap<(String, u32), isize>>> = Mutex::new(None);
