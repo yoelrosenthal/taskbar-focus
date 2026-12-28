@@ -102,6 +102,8 @@ pub struct LockSettings {
     pub friday: DayLock,
     pub saturday: DayLock,
     pub sunday: DayLock,
+    /// Locks at a time of day on chosen weekdays, besides the end-of-day lock.
+    pub daily: Vec<DailyLock>,
 }
 
 impl Default for LockSettings {
@@ -122,6 +124,7 @@ impl Default for LockSettings {
             friday: DayLock::default(),
             saturday: DayLock::default(),
             sunday: DayLock::default(),
+            daily: Vec::new(),
         }
     }
 }
@@ -172,5 +175,177 @@ impl LockSettings {
         self.locked_minutes = self.locked_minutes.clamp(0, 120);
         self.return_window_minutes = self.return_window_minutes.clamp(0, 240);
         self.relock_delay_seconds = self.relock_delay_seconds.clamp(5, 300);
+        self.clean_daily();
     }
+
+    /// Daily locks as the engine can use them: named, within their ranges, no
+    /// more than [`MAX_DAILY_LOCKS`], and each with an id of its own.
+    fn clean_daily(&mut self) {
+        let daily = &mut self.daily;
+        daily.retain_mut(|d| {
+            d.name = d.name.trim().chars().take(DAILY_LOCK_NAME_MAX).collect();
+            d.emoji = crate::config::clean_emoji(&d.emoji).unwrap_or_default();
+            d.locked_minutes = d.locked_minutes.clamp(DAILY_LOCKED.0, DAILY_LOCKED.1);
+            !d.name.is_empty()
+        });
+        daily.truncate(MAX_DAILY_LOCKS);
+        let mut seen = Vec::new();
+        for i in 0..daily.len() {
+            if daily[i].id == 0 || seen.contains(&daily[i].id) {
+                daily[i].id = next_daily_id(daily, unix_seconds());
+            }
+            seen.push(daily[i].id);
+        }
+    }
+
+    pub fn daily_lock(&self, id: u64) -> Option<&DailyLock> {
+        self.daily.iter().find(|d| d.id == id)
+    }
+
+    /// The daily lock `id`, if it locks on `day`.
+    pub fn daily_on(&self, id: u64, day: Day) -> Option<&DailyLock> {
+        self.daily_lock(id).filter(|d| d.days.has(weekday(day)))
+    }
+}
+
+/// The current time in Unix seconds, from which new daily lock ids are made.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs())
+}
+
+/// The most daily locks there can be.
+pub const MAX_DAILY_LOCKS: usize = 6;
+/// The longest name a daily lock can have, in characters.
+pub const DAILY_LOCK_NAME_MAX: usize = 20;
+/// The shortest and longest locked period of a daily lock, in minutes. Like a
+/// one-off lock, it always keeps the PC locked for a while.
+pub const DAILY_LOCKED: (i64, i64) = (1, 120);
+
+/// An id for a new daily lock: `wanted`, or the next one free above every id
+/// in `daily`. `wanted` is the time in seconds, so an id is not reused after
+/// its lock is deleted and the record of the old lock is not taken for the new
+/// one's.
+pub fn next_daily_id(daily: &[DailyLock], wanted: u64) -> u64 {
+    let highest = daily.iter().map(|d| d.id).max().unwrap_or(0);
+    wanted.max(highest + 1)
+}
+
+/// The weekdays a daily lock locks on, Monday as bit 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Days(pub u8);
+
+/// How weekdays are written in the settings file.
+pub const DAY_NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/// The weekdays written out in full, which the settings file also accepts.
+const FULL_DAY_NAMES: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
+impl Days {
+    pub fn has(self, weekday: usize) -> bool {
+        self.0 & (1 << weekday) != 0
+    }
+
+    pub fn set(&mut self, weekday: usize, on: bool) {
+        match on {
+            true => self.0 |= 1 << weekday,
+            false => self.0 &= !(1 << weekday),
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.0 & 0x7F != 0
+    }
+}
+
+impl Serialize for Days {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let names: Vec<&str> = (0..7)
+            .filter(|&d| self.has(d))
+            .map(|d| DAY_NAMES[d])
+            .collect();
+        names.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Days {
+    /// Names it does not know are left out, so a mistyped day never locks.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(d)?;
+        let mut days = Days(0);
+        for name in names {
+            let name = name.trim().to_ascii_lowercase();
+            let known = |i: usize| name == DAY_NAMES[i] || name == FULL_DAY_NAMES[i];
+            if let Some(i) = (0..7).find(|&i| known(i)) {
+                days.set(i, true);
+            }
+        }
+        Ok(days)
+    }
+}
+
+/// A lock at a time of day, on chosen weekdays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DailyLock {
+    /// Names it in the saved lock state, which outlives renaming.
+    pub id: u64,
+    pub name: String,
+    /// Shown before the name; empty for none.
+    pub emoji: String,
+    pub time: ClockTime,
+    pub days: Days,
+    /// Minutes the PC stays locked.
+    pub locked_minutes: i64,
+    pub strict: bool,
+}
+
+impl<'de> Deserialize<'de> for DailyLock {
+    /// One whose time cannot be read locks on no day, for the reason a
+    /// [`DayLock`] is turned off.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            id: u64,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            emoji: String,
+            #[serde(default)]
+            time: Option<toml::Value>,
+            #[serde(default)]
+            days: Days,
+            #[serde(default = "default_daily_locked")]
+            locked_minutes: i64,
+            #[serde(default)]
+            strict: bool,
+        }
+        let raw = Raw::deserialize(d)?;
+        let time = raw
+            .time
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .and_then(ClockTime::from_file);
+        Ok(DailyLock {
+            id: raw.id,
+            name: raw.name,
+            emoji: raw.emoji,
+            time: time.unwrap_or_default(),
+            days: if time.is_some() { raw.days } else { Days(0) },
+            locked_minutes: raw.locked_minutes,
+            strict: raw.strict,
+        })
+    }
+}
+
+fn default_daily_locked() -> i64 {
+    15
 }

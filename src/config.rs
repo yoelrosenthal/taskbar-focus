@@ -40,30 +40,9 @@ fn default_sessions() -> u32 {
     4
 }
 
-/// A one-off lock kept under a name, set again with one press from the lock
-/// panel or the tray menu.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SavedLock {
-    pub name: String,
-    /// Minutes until the PC locks.
-    pub lead_minutes: i64,
-    /// Minutes the PC stays locked.
-    pub locked_minutes: i64,
-    #[serde(default)]
-    pub strict: bool,
-    /// An emoji shown before the name and as its tray menu icon; empty for
-    /// none.
-    #[serde(default)]
-    pub emoji: String,
-}
-
-/// The most saved locks there can be: as many as fit across the lock panel.
-pub const MAX_SAVED_LOCKS: usize = 4;
-/// The longest name a saved lock can have, in characters.
-pub const SAVED_LOCK_NAME_MAX: usize = 20;
-/// The most characters a saved lock's emoji can hold. One emoji can take
-/// several, joined into one picture or given a skin tone.
-pub const SAVED_LOCK_EMOJI_MAX: usize = 8;
+/// The most characters an emoji can hold. One emoji can take several,
+/// joined into one picture or given a skin tone.
+pub const EMOJI_MAX: usize = 8;
 
 /// Whether `ch` can be part of an emoji: a pictograph, symbol or enclosed
 /// character Windows' emoji panel offers, a regional indicator or skin tone,
@@ -99,7 +78,7 @@ pub fn is_keycap_key(ch: char) -> bool {
 }
 
 /// The emoji of `typed`, or `None` when it holds anything else or more than
-/// [`SAVED_LOCK_EMOJI_MAX`] characters.
+/// [`EMOJI_MAX`] characters.
 pub fn clean_emoji(typed: &str) -> Option<String> {
     let typed = typed.trim();
     let chars: Vec<char> = typed.chars().collect();
@@ -107,48 +86,7 @@ pub fn clean_emoji(typed: &str) -> Option<String> {
         is_keycap_key(chars[i]) && matches!(chars.get(i + 1), Some('\u{FE0F}' | '\u{20E3}'))
     };
     let emoji = (0..chars.len()).all(|i| is_emoji_part(chars[i]) || keycap(i));
-    (emoji && chars.len() <= SAVED_LOCK_EMOJI_MAX).then(|| typed.to_string())
-}
-
-impl SavedLock {
-    /// Whether setting it needs a second thought: it either can't be
-    /// cancelled once set, being due within the cutoff, or it is strict.
-    pub fn needs_confirming(&self) -> bool {
-        self.strict || self.lead_minutes * 60_000 <= crate::lock::ONE_OFF_CUTOFF
-    }
-}
-
-fn default_saved_locks() -> Vec<SavedLock> {
-    vec![
-        SavedLock {
-            name: "Rest eyes".into(),
-            lead_minutes: 1,
-            locked_minutes: 2,
-            strict: false,
-            emoji: "\u{1F440}".into(),
-        },
-        SavedLock {
-            name: "Lunch".into(),
-            lead_minutes: 10,
-            locked_minutes: 30,
-            strict: false,
-            emoji: "\u{1F37D}".into(),
-        },
-    ]
-}
-
-/// Saved locks as the app can use them: named, within the one-off ranges and
-/// no more than [`MAX_SAVED_LOCKS`], whatever a hand-edited file says.
-pub fn clean_saved_locks(locks: &mut Vec<SavedLock>) {
-    let (lead, locked) = (crate::lock::ONE_OFF_LEAD, crate::lock::ONE_OFF_LOCKED);
-    locks.retain_mut(|l| {
-        l.name = l.name.trim().chars().take(SAVED_LOCK_NAME_MAX).collect();
-        l.lead_minutes = l.lead_minutes.clamp(lead.0, lead.1);
-        l.locked_minutes = l.locked_minutes.clamp(locked.0, locked.1);
-        l.emoji = clean_emoji(&l.emoji).unwrap_or_default();
-        !l.name.is_empty()
-    });
-    locks.truncate(MAX_SAVED_LOCKS);
+    (emoji && chars.len() <= EMOJI_MAX).then(|| typed.to_string())
 }
 
 impl Preset {
@@ -609,7 +547,6 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub shortcuts: Shortcuts,
     pub lock: LockSettings,
-    pub saved_locks: Vec<SavedLock>,
 }
 
 impl Default for Config {
@@ -626,7 +563,6 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             shortcuts: Shortcuts::default(),
             lock: LockSettings::default(),
-            saved_locks: default_saved_locks(),
         }
     }
 }
@@ -698,7 +634,6 @@ impl Config {
                     c.presets = default_presets();
                 }
                 c.lock.clamp();
-                clean_saved_locks(&mut c.saved_locks);
                 c.shortcuts.menu.free_lock_in();
                 (c, false)
             }

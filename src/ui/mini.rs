@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::lock::settings::MINUTE;
-use crate::lock::Glance;
+use crate::lock::{Glance, Kind};
 use crate::orchestrator::Flash;
 use crate::timer::{Phase, State};
 use crate::ui::app::App;
@@ -772,20 +772,16 @@ fn lock_view(
         return Some(plain_chip(ChipLook::Quiet, vec!["Skipped".into()]));
     }
     let mut v = match glance? {
-        Glance::Ahead {
-            lock,
-            strict,
-            one_off_for,
-        } => {
-            let texts = match one_off_for {
-                Some(locked) => one_off_texts(lock - now, locked, true),
-                None => time_texts(None, lock),
+        Glance::Ahead { lock, strict, what } => {
+            let texts = match what {
+                Kind::OneOff { locked } => one_off_texts(lock - now, locked, true),
+                _ => time_texts(None, lock),
             };
             let mut v = plain_chip(ChipLook::Quiet, texts);
             v.fill = day_bar(lock);
             v.strict = strict;
             v.keep_phase = true;
-            v.length_first = one_off_for.is_some();
+            v.length_first = what.is_one_off();
             v
         }
         Glance::Cutoff {
@@ -799,12 +795,8 @@ fn lock_view(
             v.strict = strict;
             v
         }
-        Glance::Fixed {
-            lock,
-            strict,
-            one_off_for,
-        } => {
-            let texts = match one_off_for {
+        Glance::Fixed { lock, strict, what } => {
+            let texts = match what.locked() {
                 Some(locked) => one_off_texts(lock - now, locked, false),
                 None => vec![minutes_text(lock - now)],
             };

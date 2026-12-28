@@ -45,13 +45,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{
-    Config, LengthPreset, Preset, SavedLock, Shortcuts, WakePolicy, MAX_SAVED_LOCKS,
-    SAVED_LOCK_EMOJI_MAX, SAVED_LOCK_NAME_MAX,
-};
-use crate::lock::settings::{ClockTime, DayLock, LockSettings};
+use crate::config::{Config, LengthPreset, Preset, Shortcuts, WakePolicy};
+use crate::lock::settings::{ClockTime, DailyLock, DayLock, LockSettings, MAX_DAILY_LOCKS};
 use crate::os::localtime::{day_halves, DAY_NAMES};
-use crate::ui::app::App;
+use crate::ui::app::{self, App};
 use crate::ui::fluent::{self, rect, rgb, Look, Shape};
 use crate::ui::hotkeys;
 use crate::ui::shortcuts::{self, Place};
@@ -124,12 +121,11 @@ const ID_LOCK_MINUTE: usize = 300;
 const ID_LOCK_HALF: usize = 310;
 const ID_LOCK_NUMBER: usize = 200;
 const ID_AUTOSTART: usize = 210;
-/// A saved lock's name, lengths and strict switch: these plus its slot.
-const ID_SAVED_NAME: usize = 400;
-const ID_SAVED_LEAD: usize = 410;
-const ID_SAVED_LOCKED: usize = 420;
-const ID_SAVED_STRICT: usize = 430;
-const ID_SAVED_EMOJI: usize = 440;
+const ID_DAILY_EDIT: usize = 450;
+const ID_DAILY_DELETE: usize = 460;
+/// What a daily lock's delete button shows; its accessible name is "Delete".
+const DELETE_GLYPH: &str = "\u{2715}";
+const ID_DAILY_ADD: usize = 470;
 const ID_KEYS: usize = 220;
 /// The first of the shortcut fields, one for each of [`shortcuts::ALL`].
 const ID_KEY: usize = 230;
@@ -295,11 +291,6 @@ const SPIN_REPEAT: u32 = 60;
 const COLON_W: i32 = 12;
 /// Width of the AM/PM drop-down.
 const HALF_W: i32 = 76;
-/// Width of a saved lock's name box, and of each of its minute boxes.
-const SAVED_NAME_W: i32 = 166;
-const SAVED_EMOJI_W: i32 = 44;
-const SAVED_MINUTES_W: i32 = 60;
-/// Space between neighbouring cards.
 const GAP: i32 = 4;
 /// Extra left inset of an option nested under the switch that governs it.
 const INDENT: i32 = 32;
@@ -330,8 +321,11 @@ enum Kind {
     Note,
     /// A weekday: its switch, lock time and strict switch on one line.
     Day,
-    /// A saved lock: its name, lengths and strict switch on one line.
-    Saved,
+    /// A daily lock: its name and what it does, with Edit and delete buttons.
+    /// Shown only while there is a daily lock in its place.
+    Daily,
+    /// The button that adds a daily lock. Not on a card.
+    DailyAdd,
 }
 
 /// How a static control wants to be painted: which surface it sits on, and
@@ -368,8 +362,9 @@ struct Item {
     desc: HWND,
     /// The lock time and strict switch of a [`Kind::Day`], otherwise invalid.
     day: DayControls,
-    /// The lengths and strict switch of a [`Kind::Saved`], otherwise invalid.
-    saved: SavedControls,
+    /// The delete button of a [`Kind::Daily`], whose Edit button is `hwnd`,
+    /// otherwise invalid.
+    extra: HWND,
     /// The glyph drawn in the card's icon column. Empty for rows with no card.
     icon: &'static str,
     /// Extra left inset, used to nest options under the switch that governs
@@ -397,33 +392,6 @@ struct DayControls {
 impl DayControls {
     fn all(&self) -> [HWND; 5] {
         [self.hour, self.colon, self.minute, self.half, self.strict]
-    }
-}
-
-/// The controls of a saved lock's row after its name, with the words between
-/// them.
-#[derive(Clone, Copy, Default)]
-struct SavedControls {
-    emoji: HWND,
-    lead: HWND,
-    lead_word: HWND,
-    locked: HWND,
-    locked_word: HWND,
-    minutes_word: HWND,
-    strict: HWND,
-}
-
-impl SavedControls {
-    fn all(&self) -> [HWND; 7] {
-        [
-            self.emoji,
-            self.lead,
-            self.lead_word,
-            self.locked,
-            self.locked_word,
-            self.minutes_word,
-            self.strict,
-        ]
     }
 }
 
@@ -504,6 +472,8 @@ struct State {
     /// Presets as currently edited, so switching the combo keeps changes.
     presets: Vec<Preset>,
     current: usize,
+    /// How many daily locks there are, so that only their rows show.
+    daily_count: usize,
 }
 
 /// Open the settings window. Returns its handle, or `None` if creation failed.
@@ -604,11 +574,15 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             content_h: 0,
             presets,
             current,
+            daily_count: config.lock.daily.len(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         SetWindowLongPtrW(pane, GWLP_USERDATA, ptr as isize);
 
         build(hwnd, &mut *ptr, &config);
+        if let Ok(add) = GetDlgItem(Some(pane), ID_DAILY_ADD as i32) {
+            let _ = EnableWindow(add, config.lock.daily.len() < MAX_DAILY_LOCKS);
+        }
         relayout(hwnd, &mut *ptr);
         sync_dependencies((*ptr).pane);
         refresh_status(hwnd);
@@ -1113,94 +1087,81 @@ impl Rows {
         });
     }
 
-    /// One slot for a saved lock, on a single line. An empty name leaves the
-    /// slot unused.
-    unsafe fn saved_lock(&mut self, slot: usize, lock: Option<&SavedLock>) {
-        let emoji = self.edit(ID_SAVED_EMOJI + slot, "", SAVED_EMOJI_W);
-        SendMessageW(
-            emoji,
-            EM_LIMITTEXT,
-            Some(WPARAM(2 * SAVED_LOCK_EMOJI_MAX)),
-            None,
+    /// The row of the daily lock in `slot`, or an unused row kept for one.
+    unsafe fn daily_lock(&mut self, slot: usize, lock: Option<&DailyLock>) {
+        let (label, desc) = daily_texts(lock);
+        let caption = self.caption(&label, ID_DAILY_EDIT + slot);
+        let d = ctl(
+            self.pane,
+            WC_STATICW,
+            &desc,
+            WINDOW_STYLE(SS_ENDELLIPSIS.0),
+            0,
+            0,
+            CAP_W,
+            16,
+            ID_DAILY_EDIT + slot + DESC_ID,
+            self.small,
         );
-        let emoji_cue = wide("\u{263A}");
-        SendMessageW(
-            emoji,
-            EM_SETCUEBANNER,
-            Some(WPARAM(1)),
-            Some(LPARAM(emoji_cue.as_pcwstr().0 as isize)),
-        );
-        tip(
-            self.tooltip,
-            emoji,
-            "An emoji for the button and the tray menu. Press Win + . to pick one.",
-        );
-        let name = self.edit(ID_SAVED_NAME + slot, "", SAVED_NAME_W);
-        SendMessageW(name, EM_LIMITTEXT, Some(WPARAM(SAVED_LOCK_NAME_MAX)), None);
-        let cue = wide("Add a saved lock");
-        SendMessageW(
-            name,
-            EM_SETCUEBANNER,
-            Some(WPARAM(1)),
-            Some(LPARAM(cue.as_pcwstr().0 as isize)),
-        );
-        tip(
-            self.tooltip,
-            name,
-            "Shown on the button. Clear the name to remove this saved lock.",
-        );
-        let word = |text: &str| {
+        painted_as(d, paint_as::CARD_GREY);
+        let button = |id: usize, text: &str, help: &str| {
             let h = ctl(
                 self.pane,
-                WC_STATICW,
+                WC_BUTTONW,
                 text,
-                WINDOW_STYLE(SS_CENTER.0),
+                WINDOW_STYLE(WS_TABSTOP.0),
                 0,
                 0,
-                40,
-                EDIT_H,
-                0,
+                72,
+                FIELD_H,
+                id,
                 self.font,
             );
-            painted_as(h, paint_as::CARD);
+            tip(self.tooltip, h, help);
             h
         };
-        let minutes = |id: usize, help: &str| {
-            let e = self.edit(id, "", SAVED_MINUTES_W);
-            SetWindowLongW(e, GWL_STYLE, GetWindowLongW(e, GWL_STYLE) | ES_NUMBER);
-            SendMessageW(e, EM_LIMITTEXT, Some(WPARAM(3)), None);
-            tip(self.tooltip, e, help);
-            e
-        };
-        let controls = SavedControls {
-            emoji,
-            lead_word: word("in"),
-            lead: minutes(
-                ID_SAVED_LEAD + slot,
-                "Minutes until the PC locks, from 1 to 720.",
-            ),
-            locked_word: word("min, for"),
-            locked: minutes(
-                ID_SAVED_LOCKED + slot,
-                "Minutes the PC stays locked, from 1 to 120.",
-            ),
-            minutes_word: word("min"),
-            strict: self.switch(ID_SAVED_STRICT + slot, "Strict", false, 104),
-        };
+        let edit = button(
+            ID_DAILY_EDIT + slot,
+            "Edit",
+            "Change this daily lock in the lock panel, or delete it from there.",
+        );
+        let delete = button(ID_DAILY_DELETE + slot, "Delete", "Delete this daily lock.");
+        self.push(Row {
+            kind: Kind::Daily,
+            hwnd: edit,
+            caption,
+            desc: d,
+            extra: delete,
+            icon: "\u{E787}",
+            label: "daily lock",
+            description: "time days",
+            help: "",
+            ..Row::default()
+        });
+    }
+
+    unsafe fn daily_add(&mut self) {
+        let h = ctl(
+            self.pane,
+            WC_BUTTONW,
+            "+ Add daily lock",
+            WINDOW_STYLE(WS_TABSTOP.0),
+            0,
+            0,
+            180,
+            FIELD_H,
+            ID_DAILY_ADD,
+            self.font,
+        );
         tip(
             self.tooltip,
-            controls.strict,
-            "Once it can no longer be cancelled, Exit is refused until it unlocks.",
+            h,
+            "Opens the lock panel on its Every day side.",
         );
-        fill_saved_slot(self.pane, slot, lock);
         self.push(Row {
-            kind: Kind::Saved,
-            hwnd: name,
-            saved: controls,
-            ctl_h: FIELD_H,
-            label: "Saved lock",
-            description: "name emoji lock in minutes for strict button",
-            help: "",
+            kind: Kind::DailyAdd,
+            hwnd: h,
+            label: "add daily lock",
             ..Row::default()
         });
     }
@@ -1291,7 +1252,7 @@ impl Rows {
             caption: row.caption,
             desc: row.desc,
             day: row.day,
-            saved: row.saved,
+            extra: row.extra,
             icon: row.icon,
             indent: row.indent,
             ctl_h: row.ctl_h,
@@ -1306,7 +1267,7 @@ struct Row<'a> {
     caption: HWND,
     desc: HWND,
     day: DayControls,
-    saved: SavedControls,
+    extra: HWND,
     icon: &'static str,
     indent: i32,
     ctl_h: i32,
@@ -1323,7 +1284,7 @@ impl Default for Row<'_> {
             caption: HWND::default(),
             desc: HWND::default(),
             day: DayControls::default(),
-            saved: SavedControls::default(),
+            extra: HWND::default(),
             icon: "",
             indent: 0,
             ctl_h: 0,
@@ -1906,14 +1867,16 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     for index in 0..7 {
         r.day(index, cfg.lock.day(index));
     }
-    r.header(PAGE_LOCK, "Saved locks");
+    r.header(PAGE_LOCK, "Daily locks");
     r.note(
-        "Each one is a button in the Lock the PC panel and a line in the tray menu, \
-         and sets a one-off lock with one press.",
+        "Each locks the PC at its own time on the days chosen, besides the end-of-day \
+         lock. Its warning comes 5 minutes before, and it can be skipped or postponed \
+         until then.",
     );
-    for slot in 0..MAX_SAVED_LOCKS {
-        r.saved_lock(slot, cfg.saved_locks.get(slot));
+    for slot in 0..MAX_DAILY_LOCKS {
+        r.daily_lock(slot, cfg.lock.daily.get(slot));
     }
+    r.daily_add();
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         match i {
             0 => r.header(PAGE_LOCK, "Timing"),
@@ -1946,6 +1909,14 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
                 visible[i] = true;
                 visible[st.items[i].section] = true;
             }
+        }
+    }
+
+    let mut slot = 0;
+    for (i, it) in st.items.iter().enumerate() {
+        if it.kind == Kind::Daily {
+            visible[i] &= slot < st.daily_count;
+            slot += 1;
         }
     }
 
@@ -2013,10 +1984,9 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
 }
 
 unsafe fn hide(it: &Item) {
-    for h in [it.hwnd, it.caption, it.desc]
+    for h in [it.hwnd, it.caption, it.desc, it.extra]
         .into_iter()
         .chain(it.day.all())
-        .chain(it.saved.all())
     {
         if !h.is_invalid() {
             let _ = ShowWindow(h, SW_HIDE);
@@ -2140,28 +2110,23 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
         }
-        Kind::Saved => {
-            let card_h = FIELD_H + 20;
-            let control_y = y + 10;
-            let text_y = y + (card_h - EDIT_H) / 2;
-            let s = &it.saved;
-            let mut x = left + 16;
-            text_box(s.emoji, false, x, control_y, SAVED_EMOJI_W);
-            x += SAVED_EMOJI_W + 4;
-            text_box(it.hwnd, false, x, control_y, SAVED_NAME_W);
-            x += SAVED_NAME_W + 4;
-            show(s.lead_word, x, text_y, 28, EDIT_H);
-            x += 28;
-            text_box(s.lead, false, x, control_y, SAVED_MINUTES_W);
-            x += SAVED_MINUTES_W + 4;
-            show(s.locked_word, x, text_y, 64, EDIT_H);
-            x += 64;
-            text_box(s.locked, false, x, control_y, SAVED_MINUTES_W);
-            x += SAVED_MINUTES_W + 2;
-            show(s.minutes_word, x, text_y, 30, EDIT_H);
-            show(s.strict, right - 16 - 104, control_y, 104, FIELD_H);
+        Kind::Daily => {
+            let card_h = EDIT_H + 16 + 2 + CARD_Y * 2;
+            let text_x = left + TEXT_X;
+            let buttons_w = 72 + 8 + 40;
+            let text_w = right - 16 - buttons_w - 16 - text_x;
+            let top = y + CARD_Y;
+            show(it.caption, text_x, top, text_w, EDIT_H);
+            show(it.desc, text_x, top + EDIT_H + 2, text_w, 16);
+            let control_y = y + (card_h - FIELD_H) / 2;
+            show(it.extra, right - 16 - 40, control_y, 40, FIELD_H);
+            show(it.hwnd, right - 16 - 40 - 8 - 72, control_y, 72, FIELD_H);
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
+        }
+        Kind::DailyAdd => {
+            show(it.hwnd, left, y + 2, 180, FIELD_H);
+            (y + FIELD_H + 10, None)
         }
     }
 }
@@ -2441,7 +2406,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
     let h = cd.hdr.hwndFrom;
     let id = cd.hdr.idFrom;
     let is_switch = is_checkbox(h);
-    let is_button = [ID_SAVE, ID_CANCEL, ID_SAVE_AS, ID_DEFAULTS].contains(&id);
+    let on_card = (ID_DAILY_EDIT..ID_DAILY_ADD).contains(&id);
+    let is_button =
+        [ID_SAVE, ID_CANCEL, ID_SAVE_AS, ID_DEFAULTS, ID_DAILY_ADD].contains(&id) || on_card;
     if !is_switch && !is_button {
         return LRESULT(CDRF_DODEFAULT as isize);
     }
@@ -2458,6 +2425,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
     let mut buf = [0u16; 64];
     let n = GetWindowTextW(h, &mut buf) as usize;
     let mut label: Vec<u16> = buf[..n].to_vec();
+    if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&id) {
+        label = DELETE_GLYPH.encode_utf16().collect();
+    }
     SetBkMode(cd.hdc, TRANSPARENT);
     let old_font = SelectObject(cd.hdc, st.font.into());
     if is_switch {
@@ -2471,8 +2441,7 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
             &fluent::switch(x, y, on, look, st.accent),
         );
         let day_switch = (ID_LOCK_DAY..ID_LOCK_DAY + 7).contains(&id);
-        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id)
-            || (ID_SAVED_STRICT..ID_SAVED_STRICT + MAX_SAVED_LOCKS).contains(&id);
+        let strict = (ID_LOCK_STRICT..ID_LOCK_STRICT + 7).contains(&id);
         if !day_switch {
             if !strict {
                 label = if on { "On" } else { "Off" }.encode_utf16().collect();
@@ -2495,10 +2464,14 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
         }
     } else {
         let primary = id == ID_SAVE;
+        let behind = match on_card {
+            true => fluent::CARD,
+            false => fluent::BACKGROUND,
+        };
         fluent::smooth(
             cd.hdc,
             rc,
-            fluent::BACKGROUND,
+            behind,
             &fluent::button(rc, primary, look, st.accent),
         );
         let colour = match (primary, look.enabled) {
@@ -3012,85 +2985,52 @@ unsafe fn read_lock(pane: HWND, lock: &mut LockSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the saved-lock slots, skipping those with no name, or say what is
-/// wrong with one.
-unsafe fn read_saved_locks(pane: HWND) -> Result<Vec<SavedLock>, String> {
-    let mut saved = Vec::new();
-    for slot in 0..MAX_SAVED_LOCKS {
-        let name = text_of(pane, ID_SAVED_NAME + slot).trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let minutes = |id: usize, (min, max): (i64, i64), what: &str| {
-            text_of(pane, id)
-                .trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|v| (min..=max).contains(v))
-                .ok_or_else(|| {
-                    format!("The saved lock \"{name}\" needs {what} from {min} to {max} minutes.")
-                })
-        };
-        saved.push(SavedLock {
-            lead_minutes: minutes(
-                ID_SAVED_LEAD + slot,
-                crate::lock::ONE_OFF_LEAD,
-                "a lock-in time",
-            )?,
-            locked_minutes: minutes(
-                ID_SAVED_LOCKED + slot,
-                crate::lock::ONE_OFF_LOCKED,
-                "a locked time",
-            )?,
-            strict: checked(pane, ID_SAVED_STRICT + slot),
-            emoji: crate::config::clean_emoji(&text_of(pane, ID_SAVED_EMOJI + slot)).ok_or_else(
-                || {
-                    format!(
-                        "The emoji of \"{name}\" can only hold one emoji. Press Win + . to pick one."
-                    )
-                },
-            )?,
-            name,
-        });
-    }
-    Ok(saved)
+/// The caption and description of a daily lock's row: its name, and when and
+/// for how long it locks.
+fn daily_texts(lock: Option<&DailyLock>) -> (String, String) {
+    let Some(d) = lock else {
+        return (String::new(), String::new());
+    };
+    let name = match d.emoji.is_empty() {
+        true => d.name.clone(),
+        false => format!("{} {}", d.emoji, d.name),
+    };
+    let desc = format!(
+        "{} {}, locked for {} min{}",
+        crate::os::localtime::format_time(d.time),
+        crate::ui::lock_once::days_in_words(d.days),
+        d.locked_minutes,
+        if d.strict { ", strict" } else { "" }
+    );
+    (name, desc)
 }
 
-/// Put `lock` into a saved-lock slot, or empty the slot for `None`.
-unsafe fn fill_saved_slot(pane: HWND, slot: usize, lock: Option<&SavedLock>) {
-    let set_text = |id: usize, text: &str| {
-        if let Ok(h) = GetDlgItem(Some(pane), id as i32) {
-            let _ = SetWindowTextW(h, wide(text).as_pcwstr());
-        }
-    };
-    let (name, lead, locked, strict, emoji) = match lock {
-        Some(l) => (
-            l.name.clone(),
-            l.lead_minutes.to_string(),
-            l.locked_minutes.to_string(),
-            l.strict,
-            l.emoji.clone(),
-        ),
-        None => Default::default(),
-    };
-    set_text(ID_SAVED_EMOJI + slot, &emoji);
-    set_text(ID_SAVED_NAME + slot, &name);
-    set_text(ID_SAVED_LEAD + slot, &lead);
-    set_text(ID_SAVED_LOCKED + slot, &locked);
-    set_checked(pane, ID_SAVED_STRICT + slot, strict);
-}
-
-/// Show `saved` in an open Settings window, after the lock panel changed them.
-pub fn show_saved_locks(hwnd: HWND, saved: &[SavedLock]) {
+/// Show `daily` in an open Settings window, after the lock panel changed them.
+pub fn show_daily_locks(hwnd: HWND, daily: &[DailyLock]) {
     unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         if ptr.is_null() {
             return;
         }
-        let pane = (*ptr).pane;
-        for slot in 0..MAX_SAVED_LOCKS {
-            fill_saved_slot(pane, slot, saved.get(slot));
+        let st = &mut *ptr;
+        for slot in 0..MAX_DAILY_LOCKS {
+            let (label, desc) = daily_texts(daily.get(slot));
+            for (id, text) in [
+                (ID_DAILY_EDIT + slot + CAPTION_ID, label),
+                (ID_DAILY_EDIT + slot + DESC_ID, desc),
+            ] {
+                if let Ok(h) = GetDlgItem(Some(st.pane), id as i32) {
+                    let _ = SetWindowTextW(h, wide(&text).as_pcwstr());
+                }
+            }
         }
+        st.daily_count = daily.len();
+        if let Ok(add) = GetDlgItem(Some(st.pane), ID_DAILY_ADD as i32) {
+            let _ = EnableWindow(add, daily.len() < MAX_DAILY_LOCKS);
+        }
+        let scroll = st.scroll;
+        relayout(hwnd, st);
+        scroll_to(st, scroll);
     }
 }
 
@@ -3101,7 +3041,6 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
 
     let idx = st.current.min(st.presets.len().saturating_sub(1));
     read_lock(pane, &mut cfg.lock)?;
-    cfg.saved_locks = read_saved_locks(pane)?;
     let edited = read_preset(pane, &st.presets[idx])
         .map_err(|field| format!("\"{field}\" needs a number greater than zero."))?;
     if save_as_new && !st.presets.iter().any(|p| p.name == edited.name) {
@@ -3257,9 +3196,6 @@ unsafe fn restore_defaults(st: &mut State) {
     }
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         set_text(ID_LOCK_NUMBER + i, &(n.get)(&d.lock).to_string());
-    }
-    for slot in 0..MAX_SAVED_LOCKS {
-        fill_saved_slot(pane, slot, d.saved_locks.get(slot));
     }
     set_checked(pane, ID_KEYS, d.shortcuts.enabled);
     for (i, key) in shortcuts::ALL.iter().enumerate() {
@@ -3652,6 +3588,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 },
                 (ID_CANCEL, BN_CLICKED) => {
                     let _ = DestroyWindow(hwnd);
+                }
+                (ID_DAILY_ADD, BN_CLICKED) => (*st.app).post_command(app::ID_DAILY_ADD),
+                (n, BN_CLICKED)
+                    if (ID_DAILY_EDIT..ID_DAILY_EDIT + MAX_DAILY_LOCKS).contains(&n) =>
+                {
+                    (*st.app).post_command(app::ID_DAILY_EDIT + n - ID_DAILY_EDIT)
+                }
+                (n, BN_CLICKED)
+                    if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&n) =>
+                {
+                    (*st.app).post_command(app::ID_DAILY_DELETE + n - ID_DAILY_DELETE)
                 }
                 _ => {}
             }

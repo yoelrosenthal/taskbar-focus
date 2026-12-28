@@ -1,22 +1,23 @@
 //! The panel that sets a one-off lock: when the PC locks, how long it stays
-//! locked, and whether the lock is strict.
+//! locked, and whether the lock is strict. Its "Every day" side adds a daily
+//! lock to the schedule instead, or changes or deletes one: its name and
+//! emoji, the time it locks, the weekdays it locks on, how long it keeps the PC
+//! locked and whether it is strict.
 //!
 //! Drawn like the other cards and run like [`crate::ui::confirm`]: [`ask`]
 //! keeps a nested message loop until the panel is answered, so the caller must
 //! ignore other lock commands until it returns.
 //!
-//! Saved locks sit in a row of buttons above the lengths, or two rows of two
-//! once there are three buttons, the panel growing to fit. Pressing one sets
-//! that lock, "+ Save" keeps what the panel shows under a typed name, and a
-//! right-click renames, updates or deletes one. While a name is typed, the
-//! box beside it picks an emoji from a short list, and an emoji typed in the
-//! name, such as from Windows' emoji panel, goes there instead. The caller
-//! gets the saved locks back however the panel closes, to store them.
+//! A daily lock's emoji is picked from a short list by the box beside its
+//! name, and an emoji typed in the name, such as from Windows' emoji panel,
+//! goes there instead.
 //!
 //! Keys: Tab moves between the two lengths and Strict, the arrow keys change a
 //! length by one minute (five with Shift), Space switches Strict, Enter sets
-//! the lock and Escape closes the panel. While a name is typed, Enter keeps it
-//! and Escape drops it.
+//! the lock and Escape closes the panel. On the "Every day" side Tab also
+//! reaches the name, typed straight into its box, and the time, which the
+//! arrow keys, the mouse wheel and its buttons move by five minutes, or an
+//! hour with Shift.
 
 use std::sync::Once;
 
@@ -34,18 +35,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{
-    is_emoji_part, is_keycap_key, SavedLock, MAX_SAVED_LOCKS, SAVED_LOCK_EMOJI_MAX,
-    SAVED_LOCK_NAME_MAX,
+use crate::config::{is_emoji_part, is_keycap_key, EMOJI_MAX};
+use crate::lock::settings::{
+    ClockTime, DailyLock, Days, DAILY_LOCKED, DAILY_LOCK_NAME_MAX, MAX_DAILY_LOCKS,
 };
 use crate::lock::{ONE_OFF_CUTOFF, ONE_OFF_LEAD, ONE_OFF_LOCKED};
-use crate::os::localtime::format_when;
+use crate::os::localtime::{format_time, format_time_bare, format_when};
 use crate::ui::fluent::{self, hex, Shape};
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusLockOnce";
 const W: i32 = 440;
-const H: i32 = 498;
+const H: i32 = 424;
+/// The panel's height on its "Every day" side.
+const H_DAILY: i32 = 514;
 const PAD: i32 = 24;
 /// How often the times in the summary are brought up to date, in ms.
 const REFRESH_MS: u32 = 5_000;
@@ -53,6 +56,36 @@ const TIMER_REFRESH: usize = 1;
 
 /// The quick choices under each length, in minutes.
 const PICKS: [i64; 5] = [1, 5, 15, 30, 60];
+
+/// The quick choices under a daily lock's time, in minutes after midnight.
+const TIME_PICKS: [i64; 4] = [12 * 60, 12 * 60 + 30, 15 * 60, 17 * 60];
+
+/// How the weekdays are labelled on the "Every day" side, Monday first.
+const DAY_LETTERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+
+/// Which side the panel opens on.
+pub enum Opening {
+    /// "Just once", setting a one-off lock.
+    Once,
+    /// "Every day", adding a daily lock.
+    NewDaily,
+    /// Changing this daily lock, which can also be deleted from there.
+    Edit(DailyLock),
+}
+
+/// A new daily lock as the panel first shows it: weekdays at half past
+/// twelve, for half an hour.
+fn new_daily() -> DailyLock {
+    DailyLock {
+        id: 0,
+        name: String::new(),
+        emoji: String::new(),
+        time: ClockTime(12 * 60 + 30),
+        days: Days(0x1F),
+        locked_minutes: 30,
+        strict: false,
+    }
+}
 
 /// What the panel sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,22 +111,17 @@ impl Default for Choice {
 pub enum Action {
     /// Set lock, with the lock as the panel shows it.
     Set(Choice),
-    /// A saved lock's button, which sets that lock.
-    Saved(SavedLock),
+    /// "Add to schedule" or "Save changes", with the daily lock as the panel
+    /// shows it. A new one has id 0.
+    Daily(DailyLock),
+    /// "Delete", on the daily lock with this id.
+    DeleteDaily(u64),
 }
 
-/// How the panel was answered, and the saved locks as it leaves them.
-pub struct Outcome {
-    pub action: Option<Action>,
-    pub saved: Vec<SavedLock>,
-}
-
-/// A name being typed: for a new saved lock made from the panel, or the new
-/// name of the saved lock at `index`.
+/// A daily lock's name and emoji as they are typed.
 struct Naming {
     text: String,
     emoji: String,
-    index: Option<usize>,
     /// The first half of a character typed in two halves, as an emoji is.
     high: Option<u16>,
     /// Whether the last character typed went into the emoji, so the next
@@ -102,11 +130,10 @@ struct Naming {
 }
 
 impl Naming {
-    fn new(text: &str, emoji: &str, index: Option<usize>) -> Self {
+    fn new(text: &str, emoji: &str) -> Self {
         Naming {
             text: text.to_string(),
             emoji: emoji.to_string(),
-            index,
             high: None,
             in_emoji: false,
         }
@@ -141,12 +168,12 @@ impl Naming {
                         self.emoji.extend(self.text.pop());
                     }
                 }
-                if self.emoji.chars().count() < SAVED_LOCK_EMOJI_MAX {
+                if self.emoji.chars().count() < EMOJI_MAX {
                     self.emoji.push(ch);
                 }
                 self.in_emoji = true;
             }
-            Some(ch) if !ch.is_control() && self.text.chars().count() < SAVED_LOCK_NAME_MAX => {
+            Some(ch) if !ch.is_control() && self.text.chars().count() < DAILY_LOCK_NAME_MAX => {
                 self.text.push(ch);
                 self.in_emoji = false;
             }
@@ -162,6 +189,13 @@ enum Field {
     Lead,
     Locked,
     Strict,
+    /// A daily lock's name.
+    Name,
+    /// A daily lock's time.
+    Time,
+    /// A daily lock's weekdays: the arrow keys move between them and Space
+    /// turns the one at `day_cursor` on or off.
+    Days,
 }
 
 /// Something on the panel that can be clicked.
@@ -173,27 +207,35 @@ enum Target {
     Strict,
     Cancel,
     Set,
-    /// The saved lock at this index.
-    Tile(usize),
-    /// "+ Save", which starts naming a new saved lock.
-    Add,
-    /// The emoji box beside the name being typed.
+    /// The emoji box beside a daily lock's name.
     Emoji,
-    NameSave,
-    NameCancel,
+    /// "Just once" when false, "Every day" when true.
+    Side(bool),
+    /// The weekday, Monday as 0, on the "Every day" side.
+    Day(usize),
+    /// A daily lock's name box.
+    NameBox,
+    Delete,
 }
 
 struct State {
     choice: Choice,
     focus: Field,
     pressed: Option<Target>,
-    saved: Vec<SavedLock>,
-    naming: Option<Naming>,
+    /// The "Every day" side is shown.
+    every_day: bool,
+    /// The daily lock that side shows. Its name and emoji are in
+    /// `daily_name` while the panel is open.
+    daily: DailyLock,
+    daily_name: Naming,
+    /// As many daily locks as allowed exist, so no other can be added.
+    daily_full: bool,
+    /// The weekday the keyboard is on while the weekdays have focus, Monday 0.
+    day_cursor: usize,
     font_eyebrow: HFONT,
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
-    font_tile: HFONT,
     font_picker: HFONT,
     /// Whether the panel holds the thread's caret, which it keeps, unseen, at
     /// the name being typed so that Windows' emoji panel opens beside it.
@@ -204,58 +246,31 @@ struct State {
     /// has.
     cancel_pending: bool,
     answer: *mut Option<Action>,
-    saved_out: *mut Vec<SavedLock>,
     finished: *mut bool,
 }
 
 impl State {
-    /// Keep the name being typed. A new saved lock with no name is called
-    /// after its lengths; an empty new name leaves the old one.
-    fn commit_name(&mut self) {
-        let Some(naming) = self.naming.take() else {
-            return;
-        };
-        let typed = naming.text.trim();
-        match naming.index {
-            Some(index) => {
-                if let Some(lock) = self.saved.get_mut(index) {
-                    if !typed.is_empty() {
-                        lock.name = typed.to_string();
-                    }
-                    lock.emoji = naming.emoji.clone();
-                }
-            }
-            None if self.saved.len() < MAX_SAVED_LOCKS => {
-                let name = match typed.is_empty() {
-                    true => format!("{} \u{b7} {} min", self.choice.lead, self.choice.locked),
-                    false => typed.to_string(),
-                };
-                self.saved.push(SavedLock {
-                    name,
-                    lead_minutes: self.choice.lead,
-                    locked_minutes: self.choice.locked,
-                    strict: self.choice.strict,
-                    emoji: naming.emoji.clone(),
-                });
-            }
-            None => {}
-        }
-    }
-
     fn change(&mut self, field: Field, by: i64) {
-        let (value, (low, high)) = match field {
-            Field::Lead => (&mut self.choice.lead, ONE_OFF_LEAD),
-            Field::Locked => (&mut self.choice.locked, ONE_OFF_LOCKED),
-            Field::Strict => return,
-        };
-        *value = (*value + by).clamp(low, high);
+        let value = self.value(field);
+        self.set(field, value + by);
     }
 
+    /// Set a length, kept within its range, or the time of day, which wraps
+    /// around midnight.
     fn set(&mut self, field: Field, minutes: i64) {
         let (value, (low, high)) = match field {
             Field::Lead => (&mut self.choice.lead, ONE_OFF_LEAD),
+            Field::Locked if self.every_day => (&mut self.daily.locked_minutes, DAILY_LOCKED),
             Field::Locked => (&mut self.choice.locked, ONE_OFF_LOCKED),
-            Field::Strict => return,
+            Field::Time => {
+                self.daily.time = ClockTime(minutes.rem_euclid(24 * 60) as u16);
+                return;
+            }
+            Field::Days => {
+                self.day_cursor = minutes.rem_euclid(7) as usize;
+                return;
+            }
+            Field::Strict | Field::Name => return,
         };
         *value = minutes.clamp(low, high);
     }
@@ -263,9 +278,102 @@ impl State {
     fn value(&self, field: Field) -> i64 {
         match field {
             Field::Lead => self.choice.lead,
+            Field::Locked if self.every_day => self.daily.locked_minutes,
             Field::Locked => self.choice.locked,
-            Field::Strict => 0,
+            Field::Time => i64::from(self.daily.time.0),
+            Field::Days => self.day_cursor as i64,
+            Field::Strict | Field::Name => 0,
         }
+    }
+
+    fn strict(&self) -> bool {
+        match self.every_day {
+            true => self.daily.strict,
+            false => self.choice.strict,
+        }
+    }
+
+    /// Turn the weekday at `day_cursor` on or off.
+    fn switch_day(&mut self) {
+        let on = self.daily.days.has(self.day_cursor);
+        self.daily.days.set(self.day_cursor, !on);
+    }
+
+    fn switch_strict(&mut self) {
+        match self.every_day {
+            true => self.daily.strict = !self.daily.strict,
+            false => self.choice.strict = !self.choice.strict,
+        }
+    }
+
+    /// Whether the daily lock is being changed rather than added.
+    fn editing(&self) -> bool {
+        self.daily.id != 0
+    }
+
+    /// Whether "Add to schedule" or "Save changes" can be pressed.
+    fn can_keep_daily(&self) -> bool {
+        self.daily.days.any() && (self.editing() || !self.daily_full)
+    }
+
+    /// The daily lock as the panel shows it. One left unnamed is called after
+    /// its time.
+    fn daily_lock(&self) -> DailyLock {
+        let typed = self.daily_name.text.trim();
+        let name = match typed.is_empty() {
+            true => format!("{} lock", format_time(self.daily.time)),
+            false => typed.to_string(),
+        };
+        DailyLock {
+            name,
+            emoji: self.daily_name.emoji.clone(),
+            ..self.daily.clone()
+        }
+    }
+
+    /// The fields Tab moves between.
+    fn tab_order(&self) -> &'static [Field] {
+        match self.every_day {
+            true => &[
+                Field::Name,
+                Field::Time,
+                Field::Days,
+                Field::Locked,
+                Field::Strict,
+            ],
+            false => &[Field::Lead, Field::Locked, Field::Strict],
+        }
+    }
+
+    /// The fields with a stepper and quick choices.
+    fn steppers(&self) -> [Field; 2] {
+        match self.every_day {
+            true => [Field::Time, Field::Locked],
+            false => [Field::Lead, Field::Locked],
+        }
+    }
+}
+
+/// How far one press moves `field`: five minutes for a time, an hour with
+/// Shift; one minute for a length, five with Shift; always one weekday.
+fn step(field: Field, shift: bool) -> i64 {
+    match (field, shift) {
+        (Field::Time, false) => 5,
+        (Field::Time, true) => 60,
+        (Field::Days, _) => 1,
+        (_, false) => 1,
+        (_, true) => 5,
+    }
+}
+
+/// The quick choices under `field`, with their labels.
+fn picks(field: Field) -> Vec<(i64, String)> {
+    match field {
+        Field::Time => TIME_PICKS
+            .iter()
+            .map(|&m| (m, format_time_bare(ClockTime(m as u16))))
+            .collect(),
+        _ => PICKS.iter().map(|&m| (m, m.to_string())).collect(),
     }
 }
 
@@ -289,70 +397,60 @@ fn c(v: (u8, u8, u8)) -> COLORREF {
 
 /// Top of the row holding a field's label and its stepper or switch.
 fn row_top(field: Field) -> i32 {
-    match field {
-        Field::Lead => 144 + SHIFT.get(),
-        Field::Locked => 228 + SHIFT.get(),
-        Field::Strict => 312 + SHIFT.get(),
+    match (EVERY_DAY.get(), field) {
+        (true, Field::Name) => NAME_TOP,
+        (true, Field::Time) => 132,
+        (true, Field::Locked) => 262,
+        (true, _) => 346,
+        (false, Field::Locked) => 172,
+        (false, Field::Strict) => 256,
+        (false, _) => 88,
     }
 }
 
-/// Top of the row of saved locks, under the title.
-const TILES_TOP: i32 = 80;
-const TILE_H: i32 = 50;
-const TILE_GAP: i32 = 8;
+/// Top of the weekdays' row on the "Every day" side.
+const DAYS_TOP: i32 = 214;
+/// Top of a daily lock's name row.
+const NAME_TOP: i32 = 84;
+const DAY_W: i32 = 34;
+const DAY_GAP: i32 = 4;
 
-/// How many buttons the saved-lock row holds: one per saved lock, and
-/// "+ Save" while there is room for another.
-fn tile_count(saved: usize) -> usize {
-    saved + usize::from(saved < MAX_SAVED_LOCKS)
+fn day_rect(weekday: usize) -> RECT {
+    let first = W - PAD - 7 * DAY_W - 6 * DAY_GAP;
+    let left = first + weekday as i32 * (DAY_W + DAY_GAP);
+    rect(left, DAYS_TOP, left + DAY_W, DAYS_TOP + ROW_H)
 }
 
-/// The buttons go in two rows of two once there are this many, so that each
-/// keeps room for its emoji, name and lengths.
-const TWO_ROWS_FROM: usize = 3;
-
-fn tile_rect(index: usize, count: usize) -> RECT {
-    let (columns, row, column) = match count >= TWO_ROWS_FROM {
-        true => (2, index / 2, index % 2),
-        false => (count.max(1), 0, index),
-    };
-    let n = columns as i32;
-    let width = (W - 2 * PAD - TILE_GAP * (n - 1)) / n;
-    let left = PAD + column as i32 * (width + TILE_GAP);
-    let right = match column as i32 == n - 1 {
-        true => W - PAD,
-        false => left + width,
-    };
-    let top = TILES_TOP + row as i32 * (TILE_H + TILE_GAP);
-    rect(left, top, right, top + TILE_H)
+/// The "Just once" and "Every day" halves of the switch beside the title.
+fn side_rect(every_day: bool) -> RECT {
+    let left = W - PAD - 2 * SIDE_W + i32::from(every_day) * SIDE_W;
+    rect(left, 44, left + SIDE_W, 70)
 }
+
+const SIDE_W: i32 = 88;
 
 thread_local! {
-    /// How far everything under the saved-lock buttons sits below where it
-    /// would with a single row of them: one more row when there are two.
-    static SHIFT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// The panel shows its "Every day" side.
+    static EVERY_DAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The panel changes a daily lock, so it has a Delete button and no
+    /// switch between its sides.
+    static EDITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The shift that `saved` locks need, per [`SHIFT`].
-fn shift_for(saved: usize) -> i32 {
-    match tile_count(saved) >= TWO_ROWS_FROM {
-        true => TILE_H + TILE_GAP,
-        false => 0,
+/// The panel's height on its current side.
+fn height() -> i32 {
+    match EVERY_DAY.get() {
+        true => H_DAILY,
+        false => H,
     }
 }
 
-/// The panel's height with its current rows of buttons.
-fn height() -> i32 {
-    H + SHIFT.get()
-}
-
-/// Grow or shrink the panel when the buttons change between one row and two.
+/// Grow or shrink the panel when it turns to its other side.
 unsafe fn relayout(hwnd: HWND, st: &State) {
-    let shift = shift_for(st.saved.len());
-    if shift == SHIFT.get() {
+    if st.every_day == EVERY_DAY.get() {
         return;
     }
-    SHIFT.set(shift);
+    EVERY_DAY.set(st.every_day);
     let _ = SetWindowPos(
         hwnd,
         None,
@@ -364,33 +462,14 @@ unsafe fn relayout(hwnd: HWND, st: &State) {
     );
 }
 
-/// Top of the row where a name is typed: in the middle of the buttons' space,
-/// whether they take one row or two.
-fn naming_top() -> i32 {
-    TILES_TOP + SHIFT.get() / 2
-}
-
-/// The box that picks the emoji, first in the row where a name is typed.
+/// The box that picks a daily lock's emoji, before its name.
 fn emoji_rect() -> RECT {
-    rect(PAD, naming_top() + 9, PAD + 40, naming_top() + 41)
+    rect(PAD, NAME_TOP, PAD + 40, NAME_TOP + ROW_H)
 }
 
-/// The box a name is typed into, in place of the saved-lock row.
+/// The box a daily lock's name is typed into.
 fn name_box_rect() -> RECT {
-    rect(PAD + 48, naming_top() + 9, W - PAD - 112, naming_top() + 41)
-}
-
-fn name_save_rect() -> RECT {
-    rect(
-        W - PAD - 104,
-        naming_top() + 9,
-        W - PAD - 40,
-        naming_top() + 41,
-    )
-}
-
-fn name_cancel_rect() -> RECT {
-    rect(W - PAD - 32, naming_top() + 9, W - PAD, naming_top() + 41)
+    rect(PAD + 48, NAME_TOP, W - PAD, NAME_TOP + ROW_H)
 }
 
 const ROW_H: i32 = 32;
@@ -425,9 +504,9 @@ fn more_rect(field: Field) -> RECT {
     rect(l, t, l + STEP_W, t + ROW_H)
 }
 
-fn pick_rect(field: Field, index: usize) -> RECT {
+fn pick_rect(field: Field, index: usize, count: usize) -> RECT {
     let gap = 6;
-    let count = PICKS.len() as i32;
+    let count = count as i32;
     let width = (W - 2 * PAD - gap * (count - 1)) / count;
     let left = PAD + index as i32 * (width + gap);
     let right = match index as i32 == count - 1 {
@@ -444,7 +523,12 @@ fn switch_rect() -> RECT {
 }
 
 fn cancel_rect() -> RECT {
-    rect(PAD, height() - 58, W / 2 - 5, height() - 22)
+    let left = if EDITING.get() { PAD + 104 } else { PAD };
+    rect(left, height() - 58, W / 2 - 5, height() - 22)
+}
+
+fn delete_rect() -> RECT {
+    rect(PAD, height() - 58, PAD + 96, height() - 22)
 }
 
 fn set_rect() -> RECT {
@@ -456,36 +540,37 @@ fn hit(rc: RECT, x: i32, y: i32) -> bool {
 }
 
 fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
-    if st.naming.is_some() {
-        if hit(emoji_rect(), x, y) {
-            return Some(Target::Emoji);
-        }
-        if hit(name_save_rect(), x, y) {
-            return Some(Target::NameSave);
-        }
-        if hit(name_cancel_rect(), x, y) {
-            return Some(Target::NameCancel);
-        }
-    } else {
-        let count = tile_count(st.saved.len());
-        for i in 0..count {
-            if hit(tile_rect(i, count), x, y) {
-                return Some(match i < st.saved.len() {
-                    true => Target::Tile(i),
-                    false => Target::Add,
-                });
+    if !EDITING.get() {
+        for side in [false, true] {
+            if hit(side_rect(side), x, y) {
+                return Some(Target::Side(side));
             }
         }
     }
-    for field in [Field::Lead, Field::Locked] {
+    if st.every_day {
+        if hit(emoji_rect(), x, y) {
+            return Some(Target::Emoji);
+        }
+        if hit(name_box_rect(), x, y) {
+            return Some(Target::NameBox);
+        }
+        if let Some(day) = (0..7).find(|&d| hit(day_rect(d), x, y)) {
+            return Some(Target::Day(day));
+        }
+        if EDITING.get() && hit(delete_rect(), x, y) {
+            return Some(Target::Delete);
+        }
+    }
+    for field in st.steppers() {
         if hit(less_rect(field), x, y) {
             return Some(Target::Less(field));
         }
         if hit(more_rect(field), x, y) {
             return Some(Target::More(field));
         }
-        for (i, minutes) in PICKS.iter().enumerate() {
-            if hit(pick_rect(field, i), x, y) {
+        let choices = picks(field);
+        for (i, (minutes, _)) in choices.iter().enumerate() {
+            if hit(pick_rect(field, i, choices.len()), x, y) {
                 return Some(Target::Pick(field, *minutes));
             }
         }
@@ -509,8 +594,8 @@ fn target_at(st: &State, x: i32, y: i32) -> Option<Target> {
 }
 
 /// The field a point belongs to, for the mouse wheel.
-fn field_at(y: i32) -> Option<Field> {
-    [Field::Lead, Field::Locked]
+fn field_at(st: &State, y: i32) -> Option<Field> {
+    st.steppers()
         .into_iter()
         .find(|&f| y >= row_top(f) && y < row_top(f) + ROW_H + 34)
 }
@@ -578,28 +663,38 @@ pub fn is_open() -> bool {
     !OPEN.get().is_invalid()
 }
 
-/// Ask for a one-off lock, starting from `start` and offering the `saved`
-/// locks. The outcome's action is `None` when the panel was closed without
-/// setting one.
-pub fn ask(owner: HWND, start: Choice, saved: Vec<SavedLock>) -> Outcome {
+/// Ask for a one-off lock, starting from `start`, or for a daily lock, as
+/// `opening` says. `daily_count` is how many
+/// daily locks there are. The outcome's action is `None` when the panel was
+/// closed without setting or changing one.
+pub fn ask(owner: HWND, start: Choice, opening: Opening, daily_count: usize) -> Option<Action> {
     register();
-    let mut out = Outcome {
-        action: None,
-        saved,
-    };
+    let mut out = None;
     unsafe {
-        run(owner, start, &mut out);
+        run(owner, start, opening, daily_count, &mut out);
     }
     out
 }
 
 /// Show the panel and wait for it to close, leaving its answer in `out`.
-unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
+unsafe fn run(
+    owner: HWND,
+    start: Choice,
+    opening: Opening,
+    daily_count: usize,
+    out: &mut Option<Action>,
+) -> Option<()> {
     {
         let instance = GetModuleHandleW(None).ok()?;
         let work = crate::ui::alert::monitor_work(owner);
         let x = work.left + ((work.right - work.left) - W) / 2;
-        SHIFT.set(shift_for(out.saved.len()));
+        let (every_day, daily) = match opening {
+            Opening::Once => (false, new_daily()),
+            Opening::NewDaily => (true, new_daily()),
+            Opening::Edit(lock) => (true, lock),
+        };
+        EVERY_DAY.set(every_day);
+        EDITING.set(daily.id != 0);
         let y = work.top + ((work.bottom - work.top) - height()) / 2;
         let mut finished = false;
         let hwnd = CreateWindowExW(
@@ -630,21 +725,22 @@ unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
                 locked: start.locked.clamp(ONE_OFF_LOCKED.0, ONE_OFF_LOCKED.1),
                 strict: start.strict,
             },
-            focus: Field::Lead,
+            focus: if every_day { Field::Name } else { Field::Lead },
             pressed: None,
-            saved: std::mem::take(&mut out.saved),
-            naming: None,
+            every_day,
+            daily_name: Naming::new(&daily.name, &daily.emoji),
+            daily,
+            daily_full: daily_count >= MAX_DAILY_LOCKS,
+            day_cursor: 0,
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(24, FW_SEMIBOLD.0 as i32),
             font_body: make_font(15, FW_NORMAL.0 as i32),
             font_small: make_font(13, FW_NORMAL.0 as i32),
-            font_tile: make_font(14, FW_SEMIBOLD.0 as i32),
             font_picker: make_font(PICKER_EMOJI, FW_NORMAL.0 as i32),
             caret: false,
             in_menu: false,
             cancel_pending: false,
-            answer: &mut out.action,
-            saved_out: &mut out.saved,
+            answer: out,
             finished: &mut finished,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -693,6 +789,52 @@ fn summary(choice: Choice, now: i64) -> (String, String) {
         false => cancel,
     };
     (first, second)
+}
+
+/// The two lines under a daily lock's choices: when it locks and unlocks, and
+/// until when on the day it can be skipped, or why it can't be kept.
+fn daily_summary(st: &State) -> (String, String) {
+    let d = &st.daily;
+    let until = ClockTime(((d.time.0 as i64 + d.locked_minutes) % (24 * 60)) as u16);
+    let first = format!(
+        "Locks at {} {} for {} min, until {}.",
+        format_time(d.time),
+        days_in_words(d.days),
+        d.locked_minutes,
+        format_time(until)
+    );
+    let cutoff = ClockTime(((d.time.0 as i64 + 24 * 60 - 5) % (24 * 60)) as u16);
+    let day = match d.time.0 < 5 {
+        true => "the day before",
+        false => "on the day",
+    };
+    let second = match () {
+        _ if !d.days.any() => "Pick at least one day.".to_string(),
+        _ if !st.editing() && st.daily_full => {
+            format!("The schedule is full: {MAX_DAILY_LOCKS} daily locks at most.")
+        }
+        _ if d.strict => format!(
+            "Can be skipped until {} {day}. Strict: can't exit.",
+            format_time(cutoff)
+        ),
+        _ => format!("Can be skipped until {} {day}.", format_time(cutoff)),
+    };
+    (first, second)
+}
+
+/// The weekdays of a daily lock as a sentence says them: "every day",
+/// "on weekdays", "at weekends" or "on Mon, Wed".
+pub fn days_in_words(days: Days) -> String {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    match days.0 & 0x7F {
+        0x7F => "every day".into(),
+        0x1F => "on weekdays".into(),
+        0x60 => "at weekends".into(),
+        _ => {
+            let on: Vec<&str> = (0..7).filter(|&d| days.has(d)).map(|d| NAMES[d]).collect();
+            format!("on {}", on.join(", "))
+        }
+    }
 }
 
 /// A rounded rectangle on the panel's background, with smooth corners and a
@@ -744,6 +886,8 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
     );
     let (low, high) = match field {
         Field::Lead => ONE_OFF_LEAD,
+        Field::Time => (i64::MIN, i64::MAX),
+        _ if st.every_day => DAILY_LOCKED,
         _ => ONE_OFF_LOCKED,
     };
     let value = st.value(field);
@@ -780,16 +924,14 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
     }
     SelectObject(hdc, old);
     let _ = DeleteObject(line.into());
-    text(
-        hdc,
-        &format!("{value} min"),
-        v,
-        st.font_body,
-        c(INK),
-        CENTRED,
-    );
-    for (i, minutes) in PICKS.iter().enumerate() {
-        let rc = pick_rect(field, i);
+    let shown = match field {
+        Field::Time => format_time(st.daily.time),
+        _ => format!("{value} min"),
+    };
+    text(hdc, &shown, v, st.font_body, c(INK), CENTRED);
+    let choices = picks(field);
+    for (i, (minutes, label)) in choices.iter().enumerate() {
+        let rc = pick_rect(field, i, choices.len());
         let chosen = value == *minutes;
         let (fill, ink) = if chosen {
             (c(INK), c(BG))
@@ -797,125 +939,98 @@ unsafe fn paint_stepper(hdc: HDC, st: &State, field: Field, label: &str) {
             (c(RAISED), c(DIM))
         };
         fill_round(hdc, rc, fill, fill, 6);
-        text(hdc, &minutes.to_string(), rc, st.font_small, ink, CENTRED);
+        text(hdc, label, rc, st.font_small, ink, CENTRED);
     }
 }
 
-/// The row of saved locks, or the box their name is typed into.
-unsafe fn paint_tiles(hdc: HDC, st: &State) {
-    let clipped = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0);
-    if let Some(naming) = &st.naming {
-        let emoji_fill = match st.pressed == Some(Target::Emoji) {
-            true => c(EDGE),
-            false => c(RAISED),
-        };
-        fill_round(hdc, emoji_rect(), emoji_fill, emoji_fill, 8);
-        match naming.emoji.is_empty() {
-            true => text(
-                hdc,
-                "\u{263A}+",
-                emoji_rect(),
-                st.font_body,
-                c(FAINT),
-                CENTRED,
-            ),
-            false => text(
-                hdc,
-                &naming.emoji,
-                emoji_rect(),
-                st.font_title,
-                c(INK),
-                CENTRED,
-            ),
-        }
-        let field = name_box_rect();
-        fill_round(hdc, field, c(SUNKEN), c(FOCUS), 8);
-        let inner = rect(field.left + 10, field.top, field.right - 8, field.bottom);
-        match naming.text.is_empty() {
+/// The switch beside the title between "Just once" and "Every day".
+unsafe fn paint_sides(hdc: HDC, st: &State) {
+    let whole = rect(side_rect(false).left, 44, side_rect(true).right, 70);
+    fill_round(hdc, whole, c(SUNKEN), c(EDGE), 8);
+    for (every_day, label) in [(false, "Just once"), (true, "Every day")] {
+        let rc = side_rect(every_day);
+        let ink = match st.every_day == every_day {
             true => {
-                text(hdc, "|", inner, st.font_body, c(INK), ONE_LINE);
-                let hint = rect(inner.left + 6, inner.top, inner.right, inner.bottom);
-                text(hdc, "e.g. Stretch", hint, st.font_body, c(FAINT), clipped);
+                let inner = rect(rc.left + 2, rc.top + 2, rc.right - 2, rc.bottom - 2);
+                fill_round_on(hdc, inner, c(SUNKEN), c(RAISED), c(RAISED), 6);
+                c(INK)
             }
-            false => {
-                let typed = format!("{}|", naming.text);
-                let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_PATH_ELLIPSIS.0);
-                text(hdc, &typed, inner, st.font_body, c(INK), flags);
-            }
-        }
-        let save_fill = match st.pressed == Some(Target::NameSave) {
-            true => rgb(0xC4, 0x46, 0x32),
-            false => c(ACCENT),
+            false => c(DIM),
         };
-        fill_round(hdc, name_save_rect(), save_fill, save_fill, 8);
-        let save = rgb(0xFF, 0xFF, 0xFF);
-        text(hdc, "Save", name_save_rect(), st.font_body, save, CENTRED);
-        let close_fill = match st.pressed == Some(Target::NameCancel) {
-            true => c(EDGE),
-            false => c(RAISED),
-        };
-        fill_round(hdc, name_cancel_rect(), close_fill, close_fill, 8);
-        text(
+        text(hdc, label, rc, st.font_small, ink, CENTRED);
+    }
+}
+
+/// The name, time and weekdays of the "Every day" side.
+unsafe fn paint_daily(hdc: HDC, st: &State) {
+    let naming = &st.daily_name;
+    let emoji_fill = match st.pressed == Some(Target::Emoji) {
+        true => c(EDGE),
+        false => c(RAISED),
+    };
+    fill_round(hdc, emoji_rect(), emoji_fill, emoji_fill, 8);
+    match naming.emoji.is_empty() {
+        true => text(
             hdc,
-            "\u{2715}",
-            name_cancel_rect(),
-            st.font_small,
+            "\u{263A}+",
+            emoji_rect(),
+            st.font_body,
+            c(FAINT),
+            CENTRED,
+        ),
+        false => text(
+            hdc,
+            &naming.emoji,
+            emoji_rect(),
+            st.font_title,
             c(INK),
             CENTRED,
-        );
-        return;
+        ),
     }
-    let count = tile_count(st.saved.len());
-    for i in 0..count {
-        let rc = tile_rect(i, count);
-        match st.saved.get(i) {
-            Some(lock) => {
-                let fill = match st.pressed == Some(Target::Tile(i)) {
-                    true => c(EDGE),
-                    false => c(RAISED),
-                };
-                fill_round(hdc, rc, fill, fill, 10);
-                let name = rect(rc.left + 8, rc.top + 6, rc.right - 6, rc.top + 26);
-                let label = match lock.emoji.is_empty() {
-                    true => lock.name.clone(),
-                    false => format!("{} {}", lock.emoji, lock.name),
-                };
-                text(hdc, &label, name, st.font_tile, c(INK), clipped);
-                let lengths = format!(
-                    "in {} \u{b7} {}",
-                    short_minutes(lock.lead_minutes),
-                    short_minutes(lock.locked_minutes)
-                );
-                let ink = if lock.strict { c(ACCENT) } else { c(DIM) };
-                let line = rect(rc.left + 8, rc.top + 26, rc.right - 6, rc.bottom - 6);
-                text(hdc, &lengths, line, st.font_small, ink, clipped);
-            }
-            None => {
-                let fill = match st.pressed == Some(Target::Add) {
-                    true => c(RAISED),
-                    false => c(BG),
-                };
-                fill_round(hdc, rc, fill, c(EDGE), 10);
-                let label = match st.saved.is_empty() {
-                    true => "+ Save these as a button",
-                    false => "+ Save",
-                };
-                text(hdc, label, rc, st.font_body, c(DIM), CENTRED);
-            }
+    let field = name_box_rect();
+    let focused = st.focus == Field::Name;
+    let edge = if focused { c(FOCUS) } else { c(EDGE) };
+    fill_round(hdc, field, c(SUNKEN), edge, 8);
+    let inner = rect(field.left + 10, field.top, field.right - 8, field.bottom);
+    let caret = if focused { "|" } else { "" };
+    match naming.text.is_empty() {
+        true => {
+            text(hdc, caret, inner, st.font_body, c(INK), ONE_LINE);
+            let hint = rect(inner.left + 6, inner.top, inner.right, inner.bottom);
+            let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0);
+            text(hdc, "Name, e.g. Lunch", hint, st.font_body, c(FAINT), flags);
+        }
+        false => {
+            let typed = format!("{}{caret}", naming.text);
+            let flags = DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_PATH_ELLIPSIS.0);
+            text(hdc, &typed, inner, st.font_body, c(INK), flags);
         }
     }
-}
-
-/// Minutes as saved locks are labelled: "45m", "12h", "1h30m".
-pub fn short_minutes(minutes: i64) -> String {
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m}m"),
-        (h, 0) => format!("{h}h"),
-        (h, m) => format!("{h}h{m}m"),
+    paint_stepper(hdc, st, Field::Time, "Lock at");
+    text(
+        hdc,
+        "On",
+        rect(PAD, DAYS_TOP, day_rect(0).left - 8, DAYS_TOP + ROW_H),
+        st.font_body,
+        c(INK),
+        ONE_LINE,
+    );
+    for (day, letters) in DAY_LETTERS.iter().enumerate() {
+        let rc = day_rect(day);
+        let (fill, edge, ink) = match st.daily.days.has(day) {
+            true => (c(INK), c(INK), c(BG)),
+            false => (c(BG), c(EDGE), c(DIM)),
+        };
+        let edge = match st.focus == Field::Days && st.day_cursor == day {
+            true => c(FOCUS),
+            false => edge,
+        };
+        fill_round(hdc, rc, fill, edge, 8);
+        text(hdc, letters, rc, st.font_small, ink, CENTRED);
     }
 }
 
-/// The emoji offered for a saved lock, for rest, meals, movement and sleep.
+/// The emoji offered for a daily lock, for rest, meals, movement and sleep.
 const EMOJI_CHOICES: [&str; 10] = [
     "\u{2615}",
     "\u{1F37D}",
@@ -966,9 +1081,7 @@ unsafe fn emoji_menu(hwnd: HWND, st: &mut State) -> bool {
     let Some(chosen) = track_menu(hwnd, st, menu, TPM_RETURNCMD, pt) else {
         return false;
     };
-    let Some(naming) = st.naming.as_mut() else {
-        return true;
-    };
+    let naming = &mut st.daily_name;
     match chosen {
         n if (1..=EMOJI_CHOICES.len()).contains(&n) => {
             naming.emoji = EMOJI_CHOICES[n - 1].to_string()
@@ -994,49 +1107,6 @@ unsafe fn draw_picker_item(st: &State, item: &DRAWITEMSTRUCT) {
     SetBkMode(item.hDC, TRANSPARENT);
     let ink = COLORREF(GetSysColor(ink));
     text(item.hDC, emoji, item.rcItem, st.font_picker, ink, CENTRED);
-}
-
-/// The menu of a saved lock's button: rename, update to what the panel shows,
-/// or delete it. Returns whether the panel is still open, per [`track_menu`].
-unsafe fn tile_menu(hwnd: HWND, st: &mut State, index: usize, x: i32, y: i32) -> bool {
-    const RENAME: usize = 1;
-    const UPDATE: usize = 2;
-    const DELETE: usize = 3;
-    let Ok(menu) = CreatePopupMenu() else {
-        return true;
-    };
-    let _ = AppendMenuW(menu, MF_STRING, RENAME, wide("Rename...").as_pcwstr());
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        UPDATE,
-        wide("Update to what's shown").as_pcwstr(),
-    );
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, DELETE, wide("Delete").as_pcwstr());
-    let mut pt = POINT { x, y };
-    let _ = ClientToScreen(hwnd, &mut pt);
-    let Some(chosen) = track_menu(hwnd, st, menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt) else {
-        return false;
-    };
-    match chosen {
-        RENAME => {
-            let lock = &st.saved[index];
-            st.naming = Some(Naming::new(&lock.name, &lock.emoji, Some(index)))
-        }
-        UPDATE => {
-            let lock = &mut st.saved[index];
-            lock.lead_minutes = st.choice.lead;
-            lock.locked_minutes = st.choice.locked;
-            lock.strict = st.choice.strict;
-        }
-        DELETE => {
-            st.saved.remove(index);
-        }
-        _ => {}
-    }
-    let _ = InvalidateRect(Some(hwnd), None, false);
-    true
 }
 
 /// Show `menu` at `pt` until a line is chosen or it is dismissed, then
@@ -1067,7 +1137,7 @@ unsafe fn track_menu(
 /// Keep the unseen caret at the name being typed, and give it up when no name
 /// is.
 unsafe fn sync_caret(hwnd: HWND, st: &mut State) {
-    match st.naming.is_some() {
+    match st.every_day && st.focus == Field::Name {
         true => {
             if !st.caret {
                 st.caret = CreateCaret(hwnd, None, 1, 20).is_ok();
@@ -1105,17 +1175,26 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         rgb(0xD2, 0xCB, 0xC4),
         "PC LOCK",
     );
+    let title = match EDITING.get() {
+        true => "Change daily lock",
+        false => "Lock the PC",
+    };
     text(
         hdc,
-        "Lock the PC",
-        rect(PAD, 40, W - PAD, 70),
+        title,
+        rect(PAD, 36, W - PAD, 74),
         st.font_title,
         c(INK),
         ONE_LINE,
     );
+    if !EDITING.get() {
+        paint_sides(hdc, st);
+    }
 
-    paint_tiles(hdc, st);
-    paint_stepper(hdc, st, Field::Lead, "Lock in");
+    match st.every_day {
+        true => paint_daily(hdc, st),
+        false => paint_stepper(hdc, st, Field::Lead, "Lock in"),
+    }
     paint_stepper(hdc, st, Field::Locked, "Keep locked for");
 
     let top = row_top(Field::Strict);
@@ -1136,23 +1215,20 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         DRAW_TEXT_FORMAT(ONE_LINE.0 | DT_END_ELLIPSIS.0),
     );
     let sw = switch_rect();
-    let (fill, knob) = if st.choice.strict {
+    let strict = st.strict();
+    let (fill, knob) = if strict {
         (c(ACCENT), c(BG))
     } else {
         (c(BG), c(DIM))
     };
     let edge = if st.focus == Field::Strict {
         c(FOCUS)
-    } else if st.choice.strict {
+    } else if strict {
         c(ACCENT)
     } else {
         c(DIM)
     };
-    let kx = if st.choice.strict {
-        sw.right - 18
-    } else {
-        sw.left + 5
-    };
+    let kx = if strict { sw.right - 18 } else { sw.left + 5 };
     let shapes = [
         Shape::Rounded {
             rect: sw,
@@ -1177,7 +1253,10 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     );
     let _ = DeleteObject(divider.into());
     let now = crate::os::lock::moment().wall;
-    let (first, second) = summary(st.choice, now);
+    let (first, second) = match st.every_day {
+        true => daily_summary(st),
+        false => summary(st.choice, now),
+    };
     let lines_top = top + ROW_H + 24;
     text(
         hdc,
@@ -1203,20 +1282,39 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     };
     fill_round(hdc, cancel_rect(), cancel_fill, cancel_fill, 10);
     text(hdc, "Cancel", cancel_rect(), st.font_body, c(INK), CENTRED);
-    let set_fill = if st.pressed == Some(Target::Set) {
-        rgb(0xC4, 0x46, 0x32)
-    } else {
-        c(ACCENT)
+    if EDITING.get() {
+        let delete_fill = match st.pressed == Some(Target::Delete) {
+            true => c(EDGE),
+            false => c(BG),
+        };
+        fill_round(hdc, delete_rect(), delete_fill, c(EDGE), 10);
+        text(
+            hdc,
+            "Delete",
+            delete_rect(),
+            st.font_body,
+            c(ACCENT),
+            CENTRED,
+        );
+    }
+    let enabled = !st.every_day || st.can_keep_daily();
+    let set_fill = match (enabled, st.pressed == Some(Target::Set)) {
+        (false, _) => c(RAISED),
+        (true, true) => rgb(0xC4, 0x46, 0x32),
+        (true, false) => c(ACCENT),
     };
     fill_round(hdc, set_rect(), set_fill, set_fill, 10);
-    text(
-        hdc,
-        "Set lock",
-        set_rect(),
-        st.font_body,
-        rgb(0xFF, 0xFF, 0xFF),
-        CENTRED,
-    );
+    let set_label = match (st.every_day, EDITING.get()) {
+        (false, _) => "Set lock",
+        (true, false) => "Add to schedule",
+        (true, true) => "Save changes",
+    };
+    let set_ink = if enabled {
+        rgb(0xFF, 0xFF, 0xFF)
+    } else {
+        c(FAINT)
+    };
+    text(hdc, set_label, set_rect(), st.font_body, set_ink, CENTRED);
 
     let _ = BitBlt(screen, 0, 0, W, height(), Some(hdc), 0, 0, SRCCOPY);
     SelectObject(hdc, old_bitmap);
@@ -1240,15 +1338,25 @@ fn point(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// The answer Enter or the main button gives, if it can be given now.
+fn main_answer(st: &State) -> Option<Action> {
+    match st.every_day {
+        false => Some(Action::Set(st.choice)),
+        true if st.can_keep_daily() => Some(Action::Daily(st.daily_lock())),
+        true => None,
+    }
+}
+
 unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
+    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
     match target {
         Target::Less(f) => {
             st.focus = f;
-            st.change(f, -1);
+            st.change(f, -step(f, shift));
         }
         Target::More(f) => {
             st.focus = f;
-            st.change(f, 1);
+            st.change(f, step(f, shift));
         }
         Target::Pick(f, minutes) => {
             st.focus = f;
@@ -1256,22 +1364,30 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
         }
         Target::Strict => {
             st.focus = Field::Strict;
-            st.choice.strict = !st.choice.strict;
+            st.switch_strict();
         }
         Target::Cancel => return finish(hwnd, None),
-        Target::Set => return finish(hwnd, Some(Action::Set(st.choice))),
-        Target::Tile(index) => {
-            let lock = st.saved[index].clone();
-            return finish(hwnd, Some(Action::Saved(lock)));
+        Target::Set => {
+            if let Some(answer) = main_answer(st) {
+                return finish(hwnd, Some(answer));
+            }
         }
-        Target::Add => st.naming = Some(Naming::new("", "", None)),
+        Target::Delete => return finish(hwnd, Some(Action::DeleteDaily(st.daily.id))),
+        Target::Side(every_day) => {
+            st.every_day = every_day;
+            st.focus = if every_day { Field::Name } else { Field::Lead };
+        }
+        Target::Day(day) => {
+            st.focus = Field::Days;
+            st.day_cursor = day;
+            st.switch_day();
+        }
+        Target::NameBox => st.focus = Field::Name,
         Target::Emoji => {
             if !emoji_menu(hwnd, st) {
                 return;
             }
         }
-        Target::NameSave => st.commit_name(),
-        Target::NameCancel => st.naming = None,
     }
     relayout(hwnd, st);
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1328,20 +1444,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
-            let (x, y) = point(lparam);
-            if let Some(Target::Tile(index)) = target_at(st, x, y) {
-                if tile_menu(hwnd, st, index, x, y) {
-                    relayout(hwnd, st);
-                }
-            }
-            LRESULT(0)
-        }
         WM_CHAR => {
-            let Some(naming) = st.naming.as_mut() else {
+            if !st.every_day || st.focus != Field::Name {
                 return LRESULT(0);
-            };
-            if !naming.type_unit(wparam.0 as u32) {
+            }
+            if !st.daily_name.type_unit(wparam.0 as u32) {
                 return LRESULT(0);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1353,10 +1460,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
             };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-            if let Some(field) = field_at(p.y) {
+            if let Some(field) = field_at(st, p.y) {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                let by = step(field, GetKeyState(VK_SHIFT.0 as i32) < 0);
                 st.focus = field;
-                st.change(field, if delta > 0 { 1 } else { -1 });
+                st.change(field, if delta > 0 { by } else { -by });
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
@@ -1364,38 +1472,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KEYDOWN => {
             let key = wparam.0 as u16;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            let step = if shift { 5 } else { 1 };
-            if st.naming.is_some() {
-                match key {
-                    k if k == VK_RETURN.0 => st.commit_name(),
-                    k if k == VK_ESCAPE.0 => st.naming = None,
-                    _ => return LRESULT(0),
-                }
-                relayout(hwnd, st);
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                return LRESULT(0);
-            }
+            let by = step(st.focus, shift);
             match key {
                 k if k == VK_ESCAPE.0 => {
                     finish(hwnd, None);
                     return LRESULT(0);
                 }
                 k if k == VK_RETURN.0 => {
-                    let choice = st.choice;
-                    finish(hwnd, Some(Action::Set(choice)));
+                    if let Some(answer) = main_answer(st) {
+                        finish(hwnd, Some(answer));
+                    }
                     return LRESULT(0);
                 }
                 k if k == VK_TAB.0 => {
-                    let order = [Field::Lead, Field::Locked, Field::Strict];
+                    let order = st.tab_order();
                     let at = order.iter().position(|f| *f == st.focus).unwrap_or(0);
                     let next = if shift { at + order.len() - 1 } else { at + 1 };
                     st.focus = order[next % order.len()];
                 }
-                k if k == VK_UP.0 || k == VK_RIGHT.0 => st.change(st.focus, step),
-                k if k == VK_DOWN.0 || k == VK_LEFT.0 => st.change(st.focus, -step),
-                k if k == VK_SPACE.0 && st.focus == Field::Strict => {
-                    st.choice.strict = !st.choice.strict
-                }
+                k if k == VK_UP.0 || k == VK_RIGHT.0 => st.change(st.focus, by),
+                k if k == VK_DOWN.0 || k == VK_LEFT.0 => st.change(st.focus, -by),
+                k if k == VK_SPACE.0 && st.focus == Field::Strict => st.switch_strict(),
+                k if k == VK_SPACE.0 && st.focus == Field::Days => st.switch_day(),
                 _ => return LRESULT(0),
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1404,15 +1502,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let mut st = Box::from_raw(ptr);
-            *st.saved_out = std::mem::take(&mut st.saved);
+            let st = Box::from_raw(ptr);
             *st.finished = true;
             for font in [
                 st.font_eyebrow,
                 st.font_title,
                 st.font_body,
                 st.font_small,
-                st.font_tile,
                 st.font_picker,
             ] {
                 let _ = DeleteObject(font.into());

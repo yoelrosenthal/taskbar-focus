@@ -2,7 +2,9 @@
 //! lock is coming or in force.
 //!
 //! It shows the lock in more words than the chip has room for, a timeline,
-//! and the actions that apply right now. It never takes focus, so it can be
+//! the actions that apply right now and, once there are daily locks, all of
+//! today's locks, each daily one with a button that changes it and one that
+//! skips it today. It never takes focus, so it can be
 //! used without disturbing the window being typed in, and it closes itself
 //! once the pointer has left both it and the timer window.
 
@@ -34,6 +36,19 @@ pub const WM_LOCK_HOVER_CLOSED: u32 = WM_APP + 7;
 
 /// Added to a button's index when its drop-down arrow was clicked.
 pub const ARROW: usize = 0x1_0000;
+
+/// Added to the index of a line of today's locks when its change button was
+/// clicked.
+pub const ROW_EDIT: usize = 0x2_0000;
+
+/// Added to the index of a line of today's locks when its skip button was
+/// clicked.
+pub const ROW_SKIP: usize = 0x4_0000;
+
+/// Height of a line of today's locks, and of the caption above them.
+const ROW_H: i32 = 26;
+const ROW_CAPTION_H: i32 = 22;
+const ROW_BUTTON: i32 = 22;
 
 const W: i32 = 340;
 /// Height of one line of detail.
@@ -93,6 +108,23 @@ pub struct Timeline {
     pub marks: Vec<Mark>,
 }
 
+/// One of today's locks, as a line under the timeline.
+#[derive(Clone, PartialEq)]
+pub struct TodayRow {
+    pub time: String,
+    pub name: String,
+    /// Where it stands: "Done", "Next" and so on.
+    pub state: String,
+    /// The next lock, or the one in force: drawn bright.
+    pub now: bool,
+    /// Done, skipped or missed: drawn faded.
+    pub past: bool,
+    /// It has a button that changes it.
+    pub edit: bool,
+    /// It has a button that skips it today.
+    pub skip: bool,
+}
+
 /// What the card says.
 #[derive(Clone, PartialEq)]
 pub struct Content {
@@ -105,6 +137,8 @@ pub struct Content {
     pub split: Option<usize>,
     /// The lock can no longer change: amber instead of the quiet grey.
     pub urgent: bool,
+    /// Today's locks, shown when there is more than the end-of-day lock.
+    pub today: Vec<TodayRow>,
 }
 
 struct State {
@@ -158,7 +192,37 @@ fn height(content: &Content) -> i32 {
     } else {
         BUTTON_H + 14
     };
-    timeline_top(content) + timeline + buttons + PAD
+    timeline_top(content) + timeline + today_h(content) + buttons + PAD
+}
+
+/// Height of the list of today's locks, with its caption.
+fn today_h(content: &Content) -> i32 {
+    match content.today.len() {
+        0 => 0,
+        n => ROW_CAPTION_H + ROW_H * n as i32 + 6,
+    }
+}
+
+/// Where the list of today's locks starts, under the timeline.
+fn today_top(content: &Content) -> i32 {
+    let timeline = if content.timeline.is_some() {
+        TIMELINE_H
+    } else {
+        0
+    };
+    timeline_top(content) + timeline
+}
+
+/// The change and skip buttons of line `index` of today's locks.
+fn row_buttons(content: &Content, index: usize) -> (RECT, RECT) {
+    let top = today_top(content) + ROW_CAPTION_H + ROW_H * index as i32 + (ROW_H - ROW_BUTTON) / 2;
+    let square = |right: i32| RECT {
+        left: right - ROW_BUTTON,
+        top,
+        right,
+        bottom: top + ROW_BUTTON,
+    };
+    (square(W - PAD - ROW_BUTTON - 4), square(W - PAD))
 }
 
 /// Where the timeline starts, below the title and the detail.
@@ -629,6 +693,7 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
     if let Some(line) = &st.content.timeline {
         paint_timeline(hdc, st, line, timeline_top(&st.content));
     }
+    paint_today(hdc, st);
     let count = st.content.buttons.len();
     for (i, label) in st.content.buttons.iter().enumerate() {
         let rc = button_rect(i, count, h);
@@ -671,11 +736,104 @@ unsafe fn paint(hdc: HDC, st: &State, h: i32) {
     }
 }
 
+/// The list of today's locks, under a caption.
+unsafe fn paint_today(hdc: HDC, st: &State) {
+    let content = &st.content;
+    if content.today.is_empty() {
+        return;
+    }
+    let top = today_top(content);
+    let how = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    let caption = RECT {
+        left: PAD,
+        top,
+        right: W - PAD,
+        bottom: top + ROW_CAPTION_H,
+    };
+    text(hdc, st.font_small, c(INK_DIM), "TODAY", caption, how);
+    for (i, row) in content.today.iter().enumerate() {
+        let row_top = top + ROW_CAPTION_H + ROW_H * i as i32;
+        let line = |left: i32, right: i32| RECT {
+            left,
+            top: row_top,
+            right,
+            bottom: row_top + ROW_H,
+        };
+        let ink = match (row.now, row.past) {
+            (true, _) => INK,
+            (false, true) => FREE,
+            (false, false) => INK_DIM,
+        };
+        let (edit, skip) = row_buttons(content, i);
+        let state_right = edit.left - 6;
+        text(
+            hdc,
+            st.font_time,
+            c(ink),
+            &row.time,
+            line(PAD, PAD + 70),
+            how,
+        );
+        let state_w = label_width(hdc, st.font_small, &row.state);
+        let state_left = state_right - state_w;
+        let state_ink = if row.now { AMBER } else { ink };
+        text(
+            hdc,
+            st.font_small,
+            c(state_ink),
+            &row.state,
+            line(state_left, state_right + 1),
+            how,
+        );
+        text(
+            hdc,
+            st.font_body,
+            c(ink),
+            &row.name,
+            line(PAD + 74, state_left - 8),
+            how,
+        );
+        for (shown, rc, glyph, which) in [
+            (row.edit, edit, "\u{270E}", i | ROW_EDIT),
+            (row.skip, skip, "\u{2715}", i | ROW_SKIP),
+        ] {
+            if !shown {
+                continue;
+            }
+            let colour = match () {
+                _ if st.pressed == Some(which) => BUTTON_DOWN,
+                _ if st.pressed.is_none() && st.hot_button == Some(which) => BUTTON_HOT,
+                _ => BUTTON,
+            };
+            crate::ui::fluent::round_rect(hdc, rc, c(BG), c(colour), c(colour), 6);
+            text(
+                hdc,
+                st.font_small,
+                c(INK),
+                glyph,
+                rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+}
+
 /// The button under the pointer, with [`ARROW`] added on a split button's
-/// arrow.
+/// arrow, or the change or skip button of a line of today's locks, with
+/// [`ROW_EDIT`] or [`ROW_SKIP`] added.
 fn button_at(st: &State, lparam: LPARAM) -> Option<usize> {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let inside = |rc: RECT| x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+    for (i, row) in st.content.today.iter().enumerate() {
+        let (edit, skip) = row_buttons(&st.content, i);
+        if row.edit && inside(edit) {
+            return Some(i | ROW_EDIT);
+        }
+        if row.skip && inside(skip) {
+            return Some(i | ROW_SKIP);
+        }
+    }
     let count = st.content.buttons.len();
     let h = height(&st.content);
     let i = (0..count).find(|&i| {

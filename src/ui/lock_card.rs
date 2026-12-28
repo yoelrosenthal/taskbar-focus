@@ -17,7 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::lock::settings::postpone_lengths;
-use crate::lock::{Action, Card, CardKind};
+use crate::lock::{Action, Card, CardKind, Kind};
 use crate::os::localtime::format_when;
 use crate::ui::alert::monitor_work;
 use crate::ui::wide;
@@ -77,8 +77,8 @@ impl Content {
                 format!("PC locks at {at}"),
                 "The cutoff has passed, so it can no longer be postponed or skipped.".into(),
             ),
-            CardKind::Upcoming => match card.one_off_for {
-                Some(locked) => (
+            CardKind::Upcoming => match &card.what {
+                Kind::OneOff { locked } => (
                     format!("PC locks at {at}"),
                     format!(
                         "It stays locked for {} min, until {}. It can no longer be cancelled.",
@@ -86,7 +86,15 @@ impl Content {
                         format_when(card.at + locked, now)
                     ),
                 ),
-                None => ("PC locks soon".into(), format!("It locks at {at}.")),
+                Kind::Daily { locked, .. } => (
+                    format!("{} at {at}", card.what.name().unwrap_or_default()),
+                    format!(
+                        "The PC stays locked for {} min, until {}. It can no longer be skipped.",
+                        locked / 60_000,
+                        format_when(card.at + locked, now)
+                    ),
+                ),
+                Kind::EndOfDay => ("PC locks soon".into(), format!("It locks at {at}.")),
             },
             CardKind::Late => (
                 format!("PC locks in {seconds} s"),

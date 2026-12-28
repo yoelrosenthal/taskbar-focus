@@ -1,6 +1,6 @@
 //! What the user should currently see: the card on screen and the tray line.
 
-use super::occurrence::{Key, Occurrence};
+use super::occurrence::{Key, Kind, Occurrence};
 use super::settings::{weekday, MINUTE};
 use super::{Enforcer, Engine, Moment, Session, Zone};
 
@@ -33,8 +33,7 @@ pub struct Card {
     pub kind: CardKind,
     /// The lock the card is about.
     pub key: Key,
-    /// For a one-off lock, how long it keeps the PC locked, in ms.
-    pub one_off_for: Option<i64>,
+    pub what: Kind,
     /// The lock time, or the end of the locked period, in Unix ms.
     pub at: i64,
     pub cutoff: i64,
@@ -57,20 +56,19 @@ pub enum Status {
         strict: bool,
         today: bool,
         postpone_minutes: i64,
-        /// For a one-off lock, how long it keeps the PC locked, in ms.
-        one_off_for: Option<i64>,
+        what: Kind,
     },
     CutoffPassed {
         lock: i64,
         strict: bool,
-        /// For a one-off lock, how long it keeps the PC locked, in ms.
-        one_off_for: Option<i64>,
+        what: Kind,
     },
     Next {
         lock: i64,
+        what: Kind,
     },
     Skipped {
-        next: Option<i64>,
+        next: Option<(i64, Kind)>,
     },
     Late {
         can_skip: bool,
@@ -84,15 +82,10 @@ pub enum Status {
 }
 
 /// What the timer window shows about the coming or current lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glance {
-    /// Before the cutoff warning. `lock` is in Unix ms. `one_off_for` is how
-    /// long a one-off lock keeps the PC locked, in ms.
-    Ahead {
-        lock: i64,
-        strict: bool,
-        one_off_for: Option<i64>,
-    },
+    /// Before the cutoff warning. `lock` is in Unix ms.
+    Ahead { lock: i64, strict: bool, what: Kind },
     /// From the cutoff warning until the cutoff.
     Cutoff {
         lock: i64,
@@ -100,11 +93,7 @@ pub enum Glance {
         strict: bool,
     },
     /// After the cutoff, until the last minute.
-    Fixed {
-        lock: i64,
-        strict: bool,
-        one_off_for: Option<i64>,
-    },
+    Fixed { lock: i64, strict: bool, what: Kind },
     /// The last minute before a lock, or a late return: ms until the PC locks.
     Countdown { ms: i64 },
     /// Unlocked early: the end of the locked period, and ms until it locks
@@ -205,25 +194,17 @@ impl Engine {
         let left = o.remaining(now, zone);
         let lock = now.wall + left;
         let strict = o.rules.day.strict;
-        let one_off_for = o.one_off_for();
+        let what = o.kind();
         let cutoff = o.cutoff_instant(zone);
         Some(match () {
             _ if left <= LAST_MINUTE => Glance::Countdown { ms: left.max(0) },
-            _ if o.fixed.is_some() => Glance::Fixed {
-                lock,
-                strict,
-                one_off_for,
-            },
+            _ if o.fixed.is_some() => Glance::Fixed { lock, strict, what },
             _ if cutoff - now.wall <= o.rules.warn_before_cutoff => Glance::Cutoff {
                 lock,
                 cutoff,
                 strict,
             },
-            _ => Glance::Ahead {
-                lock,
-                strict,
-                one_off_for,
-            },
+            _ => Glance::Ahead { lock, strict, what },
         })
     }
 
@@ -259,12 +240,12 @@ impl Engine {
     }
 
     fn period_card(&self, now: Moment) -> Option<Card> {
-        let (key, one_off_for, period) = self
+        let (key, what, period) = self
             .saved
             .occurrences
             .iter()
             .filter(|o| o.active())
-            .filter_map(|o| o.period.as_ref().map(|p| (o.key(), o.one_off_for(), p)))
+            .filter_map(|o| o.period.as_ref().map(|p| (o.key(), o.kind(), p)))
             .max_by_key(|(_, _, p)| p.left.remaining)?;
         let (kind, ms) = match self.enforcer {
             Enforcer::Relock { until } => (CardKind::Relock, Some(until - now.awake)),
@@ -284,7 +265,7 @@ impl Engine {
         Some(Card {
             kind,
             key,
-            one_off_for,
+            what,
             at: now.wall + period.left.remaining,
             cutoff: 0,
             seconds: ms.map(whole_seconds),
@@ -311,7 +292,7 @@ impl Engine {
         Some(Card {
             kind: CardKind::Late,
             key: o.key(),
-            one_off_for: o.one_off_for(),
+            what: o.kind(),
             at: o.lock_instant(zone),
             cutoff: 0,
             seconds: Some(whole_seconds(left)),
@@ -333,7 +314,7 @@ impl Engine {
         Some(Card {
             kind: CardKind::Upcoming,
             key: o.key(),
-            one_off_for: o.one_off_for(),
+            what: o.kind(),
             at: now.wall + o.remaining(now, zone),
             cutoff: 0,
             seconds: None,
@@ -364,7 +345,7 @@ impl Engine {
         Some(Card {
             kind: CardKind::Cutoff { passed },
             key: o.key(),
-            one_off_for: o.one_off_for(),
+            what: o.kind(),
             at: now.wall + o.remaining(now, zone),
             cutoff,
             seconds: None,
@@ -393,7 +374,7 @@ impl Engine {
                 return Status::CutoffPassed {
                     lock: now.wall + o.remaining(now, zone),
                     strict: o.rules.day.strict,
-                    one_off_for: o.one_off_for(),
+                    what: o.kind(),
                 }
             }
             Current::Adjustable(o) => {
@@ -405,7 +386,7 @@ impl Engine {
                     strict: o.rules.day.strict,
                     today: o.day == today,
                     postpone_minutes: o.rules.postpone / MINUTE,
-                    one_off_for: o.one_off_for(),
+                    what: o.kind(),
                 }
             }
             Current::None => {}
@@ -413,26 +394,117 @@ impl Engine {
         let next = self.next_lock(now, zone);
         if all
             .iter()
-            .any(|o| o.skipped && o.day == today && o.one_off.is_none())
+            .any(|o| o.skipped && o.day == today && o.end_of_day())
         {
             return Status::Skipped { next };
         }
-        next.map_or(Status::Hidden, |lock| Status::Next { lock })
+        next.map_or(Status::Hidden, |(lock, what)| Status::Next { lock, what })
     }
 
-    fn next_lock(&self, now: Moment, zone: &dyn Zone) -> Option<i64> {
+    /// The next lock of the schedule, end-of-day or daily, within a week.
+    fn next_lock(&self, now: Moment, zone: &dyn Zone) -> Option<(i64, Kind)> {
         let today = zone.day_of(now.wall);
-        (today..=today + 7)
-            .filter_map(|day| match self.find(day) {
-                Some(o) => o.pending().then(|| o.lock_instant(zone)),
+        let settings = &self.saved.accepted;
+        let pending = |o: &Occurrence| o.pending().then(|| (o.lock_instant(zone), o.kind()));
+        let mut ahead = Vec::new();
+        for day in today..=today + 7 {
+            ahead.push(match self.find(day) {
+                Some(o) => pending(o),
                 None => {
-                    let d = self.saved.accepted.day(weekday(day));
-                    d.enabled.then(|| zone.instant(day, d.time.0))
+                    let d = settings.day(weekday(day));
+                    d.enabled
+                        .then(|| (zone.instant(day, d.time.0), Kind::EndOfDay))
+                }
+            });
+            for d in settings.daily.iter().filter(|d| d.days.has(weekday(day))) {
+                ahead.push(match self.find_daily(d.id, day) {
+                    Some(o) => pending(o),
+                    None => {
+                        let o = Occurrence::daily(day, d, settings);
+                        Some((o.lock_instant(zone), o.kind()))
+                    }
+                });
+            }
+        }
+        ahead
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| *at > now.wall)
+            .min_by_key(|(at, _)| *at)
+    }
+
+    /// Today's locks, end-of-day and daily, with any one-off lock that is set,
+    /// in the order they lock. A lock turned on too late for today is left out.
+    pub fn today(&self, now: Moment, zone: &dyn Zone) -> Vec<Line> {
+        let today = zone.day_of(now.wall);
+        let next = self
+            .saved
+            .occurrences
+            .iter()
+            .filter(|o| o.pending() && !o.missed(now, zone))
+            .map(|o| o.lock_instant(zone))
+            .min();
+        let can_skip: Vec<Key> = self
+            .adjustables(now, zone)
+            .map(|i| self.saved.occurrences[i].key())
+            .collect();
+        let mut lines: Vec<Line> = self
+            .saved
+            .occurrences
+            .iter()
+            .filter(|o| match o.one_off {
+                Some(_) => o.pending() || o.active(),
+                None => o.day == today && !o.cancelled,
+            })
+            .map(|o| {
+                let at = o.lock_instant(zone);
+                let state = match () {
+                    _ if o.done => LineState::Done,
+                    _ if o.skipped => LineState::Skipped,
+                    _ if o.active() => LineState::Locked,
+                    _ if o.missed(now, zone) => LineState::Missed,
+                    _ if Some(at) == next => LineState::Next,
+                    _ => LineState::Later,
+                };
+                Line {
+                    key: o.key(),
+                    what: o.kind(),
+                    at,
+                    state,
+                    strict: o.rules.day.strict,
+                    can_skip: can_skip.contains(&o.key()),
                 }
             })
-            .filter(|&at| at > now.wall)
-            .min()
+            .collect();
+        lines.sort_by_key(|l| l.at);
+        lines
     }
+}
+
+/// One of today's locks, as a line of the list on the hover card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub key: Key,
+    pub what: Kind,
+    /// The lock time, after postponements, in Unix ms.
+    pub at: i64,
+    pub state: LineState,
+    pub strict: bool,
+    /// Its cutoff has not passed, so it can still be skipped or postponed.
+    pub can_skip: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineState {
+    Done,
+    Skipped,
+    /// In its locked period.
+    Locked,
+    /// The PC was away when it was due, past the return window.
+    Missed,
+    /// The next lock to come.
+    Next,
+    Later,
 }
 
 fn with_dismiss(first: Option<Action>) -> Vec<Action> {
