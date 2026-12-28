@@ -18,6 +18,9 @@
 //! buttons through custom draw, so they stay real controls: clicking, the
 //! keyboard, their checked state and what screen readers say all keep working.
 
+mod daily;
+mod icon_grid;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -40,8 +43,8 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
     MOD_SHIFT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_TAB, VK_UP,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -53,6 +56,8 @@ use crate::ui::fluent::{self, rect, rgb, Look, Shape};
 use crate::ui::hotkeys;
 use crate::ui::shortcuts::{self, Place};
 use crate::ui::wide;
+
+pub use daily::{daily_lock_kept, edited_daily_lock};
 
 const CLASS: &str = "TaskbarFocusSettings";
 const PANE_CLASS: &str = "TaskbarFocusSettingsPane";
@@ -112,13 +117,18 @@ const ID_HK_TOGGLE: usize = 161;
 const ID_HK_SKIP: usize = 162;
 
 /// The first of seven weekday checkboxes; the parts of each day's lock time
-/// and its strict switch follow, seven of each.
+/// and its strict switch follow, seven of each. There is an eighth lock time,
+/// [`EDITOR_CLOCK`].
 const ID_LOCK_DAY: usize = 170;
 const ID_LOCK_HOUR: usize = 180;
 const ID_LOCK_STRICT: usize = 190;
 const ID_LOCK_MINUTE: usize = 300;
 /// The AM/PM drop-down, only there when Windows uses a 12-hour clock.
 const ID_LOCK_HALF: usize = 310;
+const ID_LOCK_COLON: usize = 320;
+/// The place of the daily lock editor's time, after those of the weekdays.
+const EDITOR_CLOCK: usize = 7;
+const CLOCKS: usize = 8;
 const ID_LOCK_NUMBER: usize = 200;
 const ID_AUTOSTART: usize = 210;
 const ID_DAILY_EDIT: usize = 450;
@@ -324,6 +334,9 @@ enum Kind {
     /// A daily lock: its name and what it does, with Edit and delete buttons.
     /// Shown only while there is a daily lock in its place.
     Daily,
+    /// The editor of a daily lock, laid out by [`daily`]. Shown only while it
+    /// is open.
+    DailyEditor,
     /// The button that adds a daily lock. Not on a card.
     DailyAdd,
 }
@@ -474,6 +487,8 @@ struct State {
     current: usize,
     /// The icon of each daily lock there is; the rows beyond them stay hidden.
     daily_icons: Vec<&'static str>,
+    /// The daily lock being added or changed on the PC lock page.
+    editor: Option<daily::Editor>,
 }
 
 /// Open the settings window. Returns its handle, or `None` if creation failed.
@@ -575,14 +590,12 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             presets,
             current,
             daily_icons: daily_icons(&config.lock.daily),
+            editor: None,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         SetWindowLongPtrW(pane, GWLP_USERDATA, ptr as isize);
 
         build(hwnd, &mut *ptr, &config);
-        if let Ok(add) = GetDlgItem(Some(pane), ID_DAILY_ADD as i32) {
-            let _ = EnableWindow(add, config.lock.daily.len() < MAX_DAILY_LOCKS);
-        }
         relayout(hwnd, &mut *ptr);
         sync_dependencies((*ptr).pane);
         refresh_status(hwnd);
@@ -1025,14 +1038,11 @@ impl Rows {
         e
     }
 
-    /// One weekday's lock, on a single line.
-    unsafe fn day(&mut self, index: usize, lock: &DayLock) {
-        let name = DAY_NAMES[index];
-        let on = self.switch(ID_LOCK_DAY + index, name, lock.enabled, 48);
-        tip(self.tooltip, on, "Lock the PC on this day.");
-        let caption = self.caption(name, ID_LOCK_DAY + index);
+    /// The boxes of the lock time `index`, and its AM/PM drop-down on a 12-hour
+    /// clock.
+    unsafe fn clock(&self, index: usize, time: ClockTime) -> DayControls {
         let halves = day_halves();
-        let (hour_text, minute_text, afternoon) = clock_parts(lock.time, halves.is_some());
+        let (hour_text, minute_text, afternoon) = clock_parts(time, halves.is_some());
         let hour = self.clock_box(
             ID_LOCK_HOUR + index,
             &hour_text,
@@ -1047,7 +1057,7 @@ impl Rows {
             0,
             COLON_W,
             EDIT_H,
-            0,
+            ID_LOCK_COLON + index,
             self.font,
         );
         painted_as(colon, paint_as::CARD);
@@ -1064,6 +1074,22 @@ impl Rows {
             }
             None => HWND::default(),
         };
+        DayControls {
+            hour,
+            colon,
+            minute,
+            half,
+            strict: HWND::default(),
+        }
+    }
+
+    /// One weekday's lock, on a single line.
+    unsafe fn day(&mut self, index: usize, lock: &DayLock) {
+        let name = DAY_NAMES[index];
+        let on = self.switch(ID_LOCK_DAY + index, name, lock.enabled, 48);
+        tip(self.tooltip, on, "Lock the PC on this day.");
+        let caption = self.caption(name, ID_LOCK_DAY + index);
+        let time = self.clock(index, lock.time);
         let strict = self.switch(ID_LOCK_STRICT + index, "Strict", lock.strict, 104);
         let help = "After the cutoff, Exit is refused and this day's lock cannot be \
                     changed until its locked period ends.";
@@ -1072,13 +1098,7 @@ impl Rows {
             kind: Kind::Day,
             hwnd: on,
             caption,
-            day: DayControls {
-                hour,
-                colon,
-                minute,
-                half,
-                strict,
-            },
+            day: DayControls { strict, ..time },
             ctl_h: FIELD_H,
             label: name,
             description: "lock time strict",
@@ -1104,28 +1124,10 @@ impl Rows {
             self.small,
         );
         painted_as(d, paint_as::CARD_GREY);
-        let button = |id: usize, text: &str, help: &str| {
-            let h = ctl(
-                self.pane,
-                WC_BUTTONW,
-                text,
-                WINDOW_STYLE(WS_TABSTOP.0),
-                0,
-                0,
-                72,
-                FIELD_H,
-                id,
-                self.font,
-            );
-            tip(self.tooltip, h, help);
-            h
-        };
-        let edit = button(
-            ID_DAILY_EDIT + slot,
-            "Edit",
-            "Change this daily lock in the lock panel, or delete it from there.",
-        );
-        let delete = button(ID_DAILY_DELETE + slot, "Delete", "Delete this daily lock.");
+        let edit = self.button(ID_DAILY_EDIT + slot, "Edit", 72);
+        tip(self.tooltip, edit, "Change this daily lock.");
+        let delete = self.button(ID_DAILY_DELETE + slot, "Delete", 40);
+        tip(self.tooltip, delete, "Delete this daily lock.");
         self.push(Row {
             kind: Kind::Daily,
             hwnd: edit,
@@ -1140,24 +1142,24 @@ impl Rows {
         });
     }
 
-    unsafe fn daily_add(&mut self) {
-        let h = ctl(
+    unsafe fn button(&self, id: usize, text: &str, width: i32) -> HWND {
+        ctl(
             self.pane,
             WC_BUTTONW,
-            "+ Add daily lock",
+            text,
             WINDOW_STYLE(WS_TABSTOP.0),
             0,
             0,
-            180,
+            width,
             FIELD_H,
-            ID_DAILY_ADD,
+            id,
             self.font,
-        );
-        tip(
-            self.tooltip,
-            h,
-            "Opens the lock panel on its Every day side.",
-        );
+        )
+    }
+
+    unsafe fn daily_add(&mut self) {
+        let h = self.button(ID_DAILY_ADD, "+ Add daily lock", 180);
+        tip(self.tooltip, h, "Set up another daily lock here.");
         self.push(Row {
             kind: Kind::DailyAdd,
             hwnd: h,
@@ -1311,6 +1313,7 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         f,
     );
     painted_as(search, paint_as::FIELD);
+    crate::ui::paste::accept_lines(search);
     let keys = &cfg.shortcuts;
     let cue = wide(&format!(
         "Search settings{}",
@@ -1501,6 +1504,9 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Shown in the tray menu and usable with --preset.",
         "Renaming here and pressing Save renames the preset.",
     );
+    if let Ok(name) = GetDlgItem(Some(r.pane), ID_NAME as i32) {
+        crate::ui::paste::accept_lines(name);
+    }
 
     r.header(PAGE_TIMER, "Lengths");
     r.field(
@@ -1876,6 +1882,7 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     for slot in 0..MAX_DAILY_LOCKS {
         r.daily_lock(slot, cfg.lock.daily.get(slot));
     }
+    daily::build(r, fluent::accent());
     r.daily_add();
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         match i {
@@ -1921,17 +1928,27 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
             }
         }
     }
+    let order = layout_order(st, &mut visible);
+    daily::sync_buttons(st);
 
     let focus = GetFocus();
     let mut cards = Vec::new();
     let mut fields = Vec::new();
     let mut y = PAD;
-    for (i, it) in st.items.iter().enumerate() {
+    for i in order {
+        let it = &st.items[i];
+        let editing = it.kind == Kind::DailyEditor;
         if !visible[i] {
-            hide(it);
+            match editing {
+                true => daily::hide(st.pane),
+                false => hide(it),
+            }
             continue;
         }
-        let (next, card) = place(it, y, &mut fields);
+        let (next, card) = match st.editor.as_ref().filter(|_| editing) {
+            Some(editor) => daily::place(st.pane, editor, y, &mut fields),
+            None => place(it, y, &mut fields),
+        };
         y = next;
         if let Some(rect) = card {
             cards.push(Card {
@@ -1985,6 +2002,42 @@ unsafe fn relayout(hwnd: HWND, st: &mut State) {
     );
 }
 
+/// The rows in the order they are stacked. An open daily lock editor takes the
+/// place of the row or the button it was opened from, which is hidden.
+fn layout_order(st: &State, visible: &mut [bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..st.items.len()).collect();
+    let find = |kind: Kind, nth: usize| {
+        let mut rows = (0..st.items.len()).filter(|i| st.items[*i].kind == kind);
+        rows.nth(nth)
+    };
+    let Some(own) = find(Kind::DailyEditor, 0) else {
+        return order;
+    };
+    let Some(editor) = &st.editor else {
+        visible[own] = false;
+        return order;
+    };
+    let replaced = match editor.slot {
+        Some(slot) => find(Kind::Daily, slot),
+        None => find(Kind::DailyAdd, 0),
+    };
+    if let Some(replaced) = replaced {
+        visible[own] |= visible[replaced];
+        visible[replaced] = false;
+        order.retain(|i| *i != own);
+        let at = order.iter().position(|i| *i == replaced);
+        order.insert(at.unwrap_or(order.len()), own);
+    }
+    order
+}
+
+/// [`relayout`] without going back to the top of the page.
+unsafe fn relayout_in_place(hwnd: HWND, st: &mut State) {
+    let scroll = st.scroll;
+    relayout(hwnd, st);
+    scroll_to(st, scroll);
+}
+
 unsafe fn hide(it: &Item) {
     for h in [it.hwnd, it.caption, it.desc, it.extra]
         .into_iter()
@@ -2015,31 +2068,91 @@ unsafe fn text_height(h: HWND, width: i32) -> i32 {
     rc.bottom.max(16)
 }
 
+/// Show the control `h`, if there is one, in this place.
+unsafe fn show_at(h: HWND, x: i32, y: i32, w: i32, height: i32) {
+    if !h.is_invalid() {
+        let _ = SetWindowPos(h, None, x, y, w, height, SWP_NOZORDER);
+        let _ = ShowWindow(h, SW_SHOW);
+    }
+}
+
+/// Show the text box `edit` inside a frame `w` wide, which is added to
+/// `fields`.
+unsafe fn place_box(fields: &mut Vec<Field>, edit: HWND, spin: bool, x: i32, top: i32, w: i32) {
+    let spin_w = if spin { SPIN_W } else { 0 };
+    let text_top = top + (FIELD_H - EDIT_H) / 2;
+    show_at(edit, x + 11, text_top, w - 22 - spin_w, EDIT_H);
+    fields.push(Field {
+        rect: rect(x, top, x + w, top + FIELD_H),
+        edit,
+        spin,
+    });
+}
+
+/// Show the hour, minutes and AM/PM of `d` from `x` on.
+unsafe fn place_clock(d: &DayControls, x: i32, top: i32, fields: &mut Vec<Field>) {
+    let mut x = x;
+    place_box(fields, d.hour, true, x, top, CLOCK_W);
+    x += CLOCK_W;
+    show_at(d.colon, x, top + (FIELD_H - EDIT_H) / 2, COLON_W, EDIT_H);
+    x += COLON_W;
+    place_box(fields, d.minute, true, x, top, CLOCK_W);
+    x += CLOCK_W + 8;
+    show_at(d.half, x, top, HALF_W, 240);
+    centre_closed_dropdown(d.half, x, top);
+}
+
+/// The controls of the lock time `index`.
+unsafe fn clock_controls(pane: HWND, index: usize) -> DayControls {
+    let get = |id: usize| GetDlgItem(Some(pane), (id + index) as i32).unwrap_or_default();
+    DayControls {
+        hour: get(ID_LOCK_HOUR),
+        colon: get(ID_LOCK_COLON),
+        minute: get(ID_LOCK_MINUTE),
+        half: get(ID_LOCK_HALF),
+        strict: HWND::default(),
+    }
+}
+
+/// Put `time` into the controls of the lock time `index`.
+unsafe fn show_clock(pane: HWND, index: usize, time: ClockTime) {
+    let d = clock_controls(pane, index);
+    let (hour, minute, afternoon) = clock_parts(time, !d.half.is_invalid());
+    let _ = SetWindowTextW(d.hour, wide(&hour).as_pcwstr());
+    let _ = SetWindowTextW(d.minute, wide(&minute).as_pcwstr());
+    if !d.half.is_invalid() {
+        SendMessageW(d.half, CB_SETCURSEL, Some(WPARAM(afternoon as usize)), None);
+    }
+}
+
+/// The time in the controls of the lock time `index`, or the hours it may have
+/// when it is not a time.
+unsafe fn read_clock(pane: HWND, index: usize) -> Result<ClockTime, &'static str> {
+    let half = ID_LOCK_HALF + index;
+    let afternoon = GetDlgItem(Some(pane), half as i32)
+        .is_ok()
+        .then(|| combo_index(pane, half) == 1);
+    let hour = text_of(pane, ID_LOCK_HOUR + index);
+    let minute = text_of(pane, ID_LOCK_MINUTE + index);
+    clock_time(&hour, &minute, afternoon).ok_or(match afternoon {
+        Some(_) => "1 to 12",
+        None => "0 to 23",
+    })
+}
+
+/// Say what is wrong in a message box over the settings window.
+unsafe fn warn(hwnd: HWND, text: &str) {
+    MessageBoxW(
+        Some(hwnd),
+        wide(text).as_pcwstr(),
+        wide(crate::APP_NAME).as_pcwstr(),
+        MB_OK | MB_ICONWARNING,
+    );
+}
+
 /// Position one row at `y`, returning the top of the next row and the card to
 /// paint behind this one. The frames of its text boxes are added to `fields`.
 unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT>) {
-    let show = |h: HWND, x: i32, y: i32, w: i32, hh: i32| {
-        if !h.is_invalid() {
-            let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER);
-            let _ = ShowWindow(h, SW_SHOW);
-        }
-    };
-    let mut text_box = |edit: HWND, spin: bool, x: i32, top: i32, w: i32| {
-        let frame = rect(x, top, x + w, top + FIELD_H);
-        let spin_w = if spin { SPIN_W } else { 0 };
-        show(
-            edit,
-            x + 11,
-            top + (FIELD_H - EDIT_H) / 2,
-            w - 22 - spin_w,
-            EDIT_H,
-        );
-        fields.push(Field {
-            rect: frame,
-            edit,
-            spin,
-        });
-    };
     let left = it.indent;
     let right = ITEM_W;
     let card = |top: i32, bottom: i32| rect(left, top, right, bottom);
@@ -2047,13 +2160,13 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
     match it.kind {
         Kind::Header => {
             let y = if y > PAD { y + 22 } else { y };
-            show(it.hwnd, 2, y, ITEM_W, 22);
+            show_at(it.hwnd, 2, y, ITEM_W, 22);
             (y + 30, None)
         }
         Kind::Note => {
             let width = ITEM_W - left - 4;
             let h = text_height(it.hwnd, width);
-            show(it.hwnd, left + 2, y + 2, width, h);
+            show_at(it.hwnd, left + 2, y + 2, width, h);
             (y + h + 14, None)
         }
         Kind::Check | Kind::Field => {
@@ -2072,16 +2185,18 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             let block = EDIT_H + if desc_h > 0 { desc_h + 2 } else { 0 };
             let card_h = (block + CARD_Y * 2).max(FIELD_H + 20);
             let top = y + (card_h - block) / 2;
-            show(it.caption, text_x, top, text_w, EDIT_H);
+            show_at(it.caption, text_x, top, text_w, EDIT_H);
             if desc_h > 0 {
-                show(it.desc, text_x, top + EDIT_H + 2, text_w, desc_h);
+                show_at(it.desc, text_x, top + EDIT_H + 2, text_w, desc_h);
             }
             let control_x = right - 16 - control_w;
             let control_y = y + (card_h - FIELD_H) / 2;
             match it.kind {
-                Kind::Check => show(it.hwnd, control_x, control_y, control_w, FIELD_H),
-                _ if it.ctl_h > FIELD_H => show(it.hwnd, control_x, control_y, control_w, it.ctl_h),
-                _ => text_box(it.hwnd, false, control_x, control_y, control_w),
+                Kind::Check => show_at(it.hwnd, control_x, control_y, control_w, FIELD_H),
+                _ if it.ctl_h > FIELD_H => {
+                    show_at(it.hwnd, control_x, control_y, control_w, it.ctl_h)
+                }
+                _ => place_box(fields, it.hwnd, false, control_x, control_y, control_w),
             }
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
@@ -2089,8 +2204,8 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
         Kind::Day => {
             let card_h = FIELD_H + 20;
             let control_y = y + 10;
-            show(it.hwnd, left + 8, control_y, 48, FIELD_H);
-            show(
+            show_at(it.hwnd, left + 8, control_y, 48, FIELD_H);
+            show_at(
                 it.caption,
                 left + 68,
                 y + (card_h - EDIT_H) / 2,
@@ -2098,17 +2213,8 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
                 EDIT_H,
             );
             let d = &it.day;
-            let text_y = y + (card_h - EDIT_H) / 2;
-            let mut x = left + 196;
-            text_box(d.hour, true, x, control_y, CLOCK_W);
-            x += CLOCK_W;
-            show(d.colon, x, text_y, COLON_W, EDIT_H);
-            x += COLON_W;
-            text_box(d.minute, true, x, control_y, CLOCK_W);
-            x += CLOCK_W + 8;
-            show(d.half, x, control_y, HALF_W, 240);
-            centre_closed_dropdown(d.half, x, control_y);
-            show(d.strict, right - 16 - 104, control_y, 104, FIELD_H);
+            place_clock(d, left + 196, control_y, fields);
+            show_at(d.strict, right - 16 - 104, control_y, 104, FIELD_H);
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
         }
@@ -2118,16 +2224,17 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             let buttons_w = 72 + 8 + 40;
             let text_w = right - 16 - buttons_w - 16 - text_x;
             let top = y + CARD_Y;
-            show(it.caption, text_x, top, text_w, EDIT_H);
-            show(it.desc, text_x, top + EDIT_H + 2, text_w, 16);
+            show_at(it.caption, text_x, top, text_w, EDIT_H);
+            show_at(it.desc, text_x, top + EDIT_H + 2, text_w, 16);
             let control_y = y + (card_h - FIELD_H) / 2;
-            show(it.extra, right - 16 - 40, control_y, 40, FIELD_H);
-            show(it.hwnd, right - 16 - 40 - 8 - 72, control_y, 72, FIELD_H);
+            show_at(it.extra, right - 16 - 40, control_y, 40, FIELD_H);
+            show_at(it.hwnd, right - 16 - 40 - 8 - 72, control_y, 72, FIELD_H);
             let bottom = y + card_h;
             (bottom + GAP, Some(card(y, bottom)))
         }
+        Kind::DailyEditor => (y, None),
         Kind::DailyAdd => {
-            show(it.hwnd, left, y + 2, 180, FIELD_H);
+            show_at(it.hwnd, left, y + 2, 180, FIELD_H);
             (y + FIELD_H + 10, None)
         }
     }
@@ -2407,8 +2514,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
     }
     let h = cd.hdr.hwndFrom;
     let id = cd.hdr.idFrom;
-    let is_switch = is_checkbox(h);
-    let on_card = (ID_DAILY_EDIT..ID_DAILY_ADD).contains(&id);
+    let day_letters = daily::day_letters(id);
+    let is_switch = is_checkbox(h) && day_letters.is_none();
+    let on_card = (ID_DAILY_EDIT..ID_DAILY_ADD).contains(&id) || daily::owns(id);
     let is_button =
         [ID_SAVE, ID_CANCEL, ID_SAVE_AS, ID_DEFAULTS, ID_DAILY_ADD].contains(&id) || on_card;
     if !is_switch && !is_button {
@@ -2429,6 +2537,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
     let mut label: Vec<u16> = buf[..n].to_vec();
     if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&id) {
         label = DELETE_GLYPH.encode_utf16().collect();
+    }
+    if let Some(letters) = day_letters {
+        label = letters.encode_utf16().collect();
     }
     SetBkMode(cd.hdc, TRANSPARENT);
     let old_font = SelectObject(cd.hdc, st.font.into());
@@ -2465,7 +2576,9 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
             );
         }
     } else {
-        let primary = id == ID_SAVE;
+        let checked = SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
+        let day_on = day_letters.is_some() && checked;
+        let primary = [ID_SAVE, daily::ID_KEEP].contains(&id) || day_on;
         let behind = match on_card {
             true => fluent::CARD,
             false => fluent::BACKGROUND,
@@ -2482,6 +2595,10 @@ unsafe fn custom_draw(st: &State, lparam: LPARAM) -> LRESULT {
             (_, false) => fluent::TEXT_DISABLED,
         };
         SetTextColor(cd.hdc, rgb(colour));
+        if let Some(editor) = st.editor.as_ref().filter(|_| id == daily::ID_ICON) {
+            fluent::paint_glyph(cd.hdc, rc, editor.glyph(), 18, rgb(colour));
+            label.clear();
+        }
         let mut text_rc = rc;
         DrawTextW(
             cd.hdc,
@@ -2578,11 +2695,14 @@ unsafe fn key_box(h: HWND) -> Option<KeyBox> {
 }
 
 /// Keys that boxes of the settings window `hwnd` handle themselves, before
-/// any shortcut or dialog key: recording a shortcut, and stepping a lock time
-/// with Up and Down. Returns whether `msg` was used up, in which case it must
+/// any shortcut or dialog key: the keys of the daily lock editor, recording a
+/// shortcut, and stepping a lock time with Up and Down. Returns whether `msg` was used up, in which case it must
 /// not be passed on.
 pub fn box_key(hwnd: HWND, msg: &MSG) -> bool {
-    unsafe { IsChild(hwnd, msg.hwnd).as_bool() && (record_key(msg) || step_key(msg)) }
+    unsafe {
+        IsChild(hwnd, msg.hwnd).as_bool()
+            && (daily::key(hwnd, msg) || record_key(msg) || step_key(msg))
+    }
 }
 
 /// Up and Down in an hour or minute box step it, like its chevrons.
@@ -2874,8 +2994,8 @@ fn clock_time(hour: &str, minute: &str, afternoon: Option<bool>) -> Option<Clock
 /// Whether `h` is the hour or minute box of a lock time.
 unsafe fn is_clock_box(h: HWND) -> bool {
     let id = GetDlgCtrlID(h) as usize;
-    (ID_LOCK_HOUR..ID_LOCK_HOUR + 7).contains(&id)
-        || (ID_LOCK_MINUTE..ID_LOCK_MINUTE + 7).contains(&id)
+    (ID_LOCK_HOUR..ID_LOCK_HOUR + CLOCKS).contains(&id)
+        || (ID_LOCK_MINUTE..ID_LOCK_MINUTE + CLOCKS).contains(&id)
 }
 
 /// Move the hour or minute box `edit` by `delta`, wrapping around at either
@@ -2885,7 +3005,7 @@ unsafe fn step_clock(edit: HWND, delta: i32) {
     let id = GetDlgCtrlID(edit) as usize;
     let twelve_hour = day_halves().is_some();
     let (low, high, pad) = match id {
-        _ if (ID_LOCK_MINUTE..ID_LOCK_MINUTE + 7).contains(&id) => (0, 59, true),
+        _ if (ID_LOCK_MINUTE..ID_LOCK_MINUTE + CLOCKS).contains(&id) => (0, 59, true),
         _ if twelve_hour => (1, 12, false),
         _ => (0, 23, true),
     };
@@ -2944,20 +3064,7 @@ unsafe fn read_preset(pane: HWND, base: &Preset) -> Result<Preset, &'static str>
 /// Read the Lock page, or say what is wrong with it.
 unsafe fn read_lock(pane: HWND, lock: &mut LockSettings) -> Result<(), String> {
     for (index, name) in DAY_NAMES.iter().enumerate() {
-        let afternoon = GetDlgItem(Some(pane), (ID_LOCK_HALF + index) as i32)
-            .is_ok()
-            .then(|| combo_index(pane, ID_LOCK_HALF + index) == 1);
-        let hours = if afternoon.is_some() {
-            "1 to 12"
-        } else {
-            "0 to 23"
-        };
-        let time = clock_time(
-            &text_of(pane, ID_LOCK_HOUR + index),
-            &text_of(pane, ID_LOCK_MINUTE + index),
-            afternoon,
-        )
-        .ok_or_else(|| {
+        let time = read_clock(pane, index).map_err(|hours| {
             format!("{name}'s lock needs an hour from {hours} and minutes from 0 to 59.")
         })?;
         *lock.day_mut(index) = DayLock {
@@ -3011,7 +3118,7 @@ fn daily_icons(daily: &[DailyLock]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Show `daily` in an open Settings window, after the lock panel changed them.
+/// Show `daily` in an open Settings window, after they changed.
 pub fn show_daily_locks(hwnd: HWND, daily: &[DailyLock]) {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
@@ -3031,30 +3138,28 @@ pub fn show_daily_locks(hwnd: HWND, daily: &[DailyLock]) {
             }
         }
         st.daily_icons = daily_icons(daily);
-        if let Ok(add) = GetDlgItem(Some(st.pane), ID_DAILY_ADD as i32) {
-            let _ = EnableWindow(add, daily.len() < MAX_DAILY_LOCKS);
-        }
-        let scroll = st.scroll;
-        relayout(hwnd, st);
-        scroll_to(st, scroll);
+        daily::follow(st, daily);
+        relayout_in_place(hwnd, st);
     }
 }
 
-unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, String> {
+/// The configuration as every page shows it, or what is wrong with it. Nothing
+/// is changed or saved.
+unsafe fn collect(st: &State, save_as_new: bool) -> Result<Config, String> {
     let pane = st.pane;
-    let app = &mut *st.app;
+    let app = &*st.app;
     let mut cfg = app.config().clone();
 
     let idx = st.current.min(st.presets.len().saturating_sub(1));
     read_lock(pane, &mut cfg.lock)?;
     let edited = read_preset(pane, &st.presets[idx])
         .map_err(|field| format!("\"{field}\" needs a number greater than zero."))?;
-    if save_as_new && !st.presets.iter().any(|p| p.name == edited.name) {
-        st.presets.push(edited.clone());
-    } else {
-        st.presets[idx] = edited.clone();
-    }
     cfg.presets = st.presets.clone();
+    if save_as_new && !cfg.presets.iter().any(|p| p.name == edited.name) {
+        cfg.presets.push(edited.clone());
+    } else {
+        cfg.presets[idx] = edited.clone();
+    }
     cfg.active_preset = edited.name;
 
     cfg.behavior.sequence_enabled = checked(pane, ID_SEQUENCE);
@@ -3192,13 +3297,7 @@ unsafe fn restore_defaults(st: &mut State) {
         let lock = d.lock.day(index);
         set_checked(pane, ID_LOCK_DAY + index, lock.enabled);
         set_checked(pane, ID_LOCK_STRICT + index, lock.strict);
-        let twelve_hour = GetDlgItem(Some(pane), (ID_LOCK_HALF + index) as i32).ok();
-        let (hour, minute, afternoon) = clock_parts(lock.time, twelve_hour.is_some());
-        set_text(ID_LOCK_HOUR + index, &hour);
-        set_text(ID_LOCK_MINUTE + index, &minute);
-        if let Some(half) = twelve_hour {
-            SendMessageW(half, CB_SETCURSEL, Some(WPARAM(afternoon as usize)), None);
-        }
+        show_clock(pane, index, lock.time);
     }
     for (i, n) in LOCK_NUMBERS.iter().enumerate() {
         set_text(ID_LOCK_NUMBER + i, &(n.get)(&d.lock).to_string());
@@ -3564,49 +3663,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     BN_CLICKED,
                 ) => sync_dependencies(st.pane),
                 (ID_SAVE | ID_SAVE_AS, BN_CLICKED) => match collect(st, id == ID_SAVE_AS) {
+                    Ok(_) if st.editor.is_some() => daily::keep(hwnd, st, Some(id)),
                     Ok(cfg) => {
                         let autostart = crate::os::autostart::set(checked(st.pane, ID_AUTOSTART));
                         (*st.app).apply_config(cfg);
                         if let Err(why) = autostart {
-                            let msg = wide(&format!(
-                                "Start with Windows: {why}\n\nEverything else has been saved."
-                            ));
-                            let cap = wide(crate::APP_NAME);
-                            MessageBoxW(
-                                Some(hwnd),
-                                msg.as_pcwstr(),
-                                cap.as_pcwstr(),
-                                MB_OK | MB_ICONWARNING,
+                            warn(
+                                hwnd,
+                                &format!(
+                                    "Start with Windows: {why}\n\nEverything else has been saved."
+                                ),
                             );
                         }
                         let _ = DestroyWindow(hwnd);
                     }
                     Err(problem) => {
-                        let msg = wide(&format!("{problem}\n\nNothing has been saved."));
-                        let cap = wide(crate::APP_NAME);
-                        MessageBoxW(
-                            Some(hwnd),
-                            msg.as_pcwstr(),
-                            cap.as_pcwstr(),
-                            MB_OK | MB_ICONWARNING,
-                        );
+                        warn(hwnd, &format!("{problem}\n\nNothing has been saved."));
                     }
                 },
                 (ID_CANCEL, BN_CLICKED) => {
                     let _ = DestroyWindow(hwnd);
-                }
-                (ID_DAILY_ADD, BN_CLICKED) => (*st.app).post_command(app::ID_DAILY_ADD),
-                (n, BN_CLICKED)
-                    if (ID_DAILY_EDIT..ID_DAILY_EDIT + MAX_DAILY_LOCKS).contains(&n) =>
-                {
-                    (*st.app).post_command(app::ID_DAILY_EDIT + n - ID_DAILY_EDIT)
                 }
                 (n, BN_CLICKED)
                     if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&n) =>
                 {
                     (*st.app).post_command(app::ID_DAILY_DELETE + n - ID_DAILY_DELETE)
                 }
-                _ => {}
+                _ => daily::command(hwnd, st, id, code),
             }
             LRESULT(0)
         }

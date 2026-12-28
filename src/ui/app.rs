@@ -77,10 +77,8 @@ const ID_LOCK_SKIP: usize = 1011;
 const ID_LOCK_SKIP_LATE: usize = 1012;
 const ID_LOCK_END: usize = 1013;
 const ID_LOCK_ONCE: usize = 1015;
-/// "+ Add daily lock" in Settings.
-pub const ID_DAILY_ADD: usize = 1060;
-/// "Edit" on the row of a daily lock in Settings, plus its index.
-pub const ID_DAILY_EDIT: usize = 1061;
+/// Keep the daily lock in the editor of the Settings window.
+pub const ID_DAILY_KEEP: usize = 1060;
 /// The delete button on the row of a daily lock in Settings, plus its index.
 pub const ID_DAILY_DELETE: usize = 1070;
 /// The menu's first line, which names the app and its state. It is not
@@ -1067,16 +1065,35 @@ impl App {
                     .lock_once(choice.lead, choice.locked, choice.strict);
                 self.apply_events(events);
             }
-            Some(crate::ui::lock_once::Action::Daily(lock)) => self.keep_daily_lock(lock),
+            Some(crate::ui::lock_once::Action::Daily(lock)) => {
+                self.keep_daily_lock(lock);
+            }
             Some(crate::ui::lock_once::Action::DeleteDaily(id)) => self.delete_daily_lock(id),
         }
     }
 
-    /// Add `lock` to the schedule, or put it in place of the daily lock with
-    /// its id.
-    fn keep_daily_lock(&mut self, mut lock: crate::lock::settings::DailyLock) {
-        if !self.confirm_daily_change(&lock) {
+    /// Keep the daily lock in the editor of the Settings window, which then
+    /// closes its editor.
+    fn keep_edited_daily_lock(&mut self) {
+        if crate::ui::confirm::is_open() || crate::ui::lock_once::is_open() {
             return;
+        }
+        let Some(settings) = self.settings_hwnd else {
+            return;
+        };
+        let Some(lock) = crate::ui::settings::edited_daily_lock(settings) else {
+            return;
+        };
+        if self.keep_daily_lock(lock) {
+            crate::ui::settings::daily_lock_kept(settings);
+        }
+    }
+
+    /// Add `lock` to the schedule, or put it in place of the daily lock with
+    /// its id. Returns whether the user agreed to it.
+    fn keep_daily_lock(&mut self, mut lock: crate::lock::settings::DailyLock) -> bool {
+        if !self.confirm_daily_change(&lock) {
+            return false;
         }
         let mut config = self.orch.config.clone();
         let daily = &mut config.lock.daily;
@@ -1094,6 +1111,7 @@ impl App {
         };
         crate::audit::log(&format!("lock: daily lock {verb}"));
         self.apply_daily_change(config, &lock.name);
+        true
     }
 
     /// Changing when or how a strict daily lock locks is confirmed first, like
@@ -1807,19 +1825,7 @@ impl App {
             ID_LOCK_POSTPONE | ID_LOCK_SKIP | ID_LOCK_SKIP_LATE | ID_LOCK_END | ID_LOCK_ONCE => {
                 self.run_lock_action(id, self.menu_lock_key)
             }
-            ID_DAILY_ADD => self.open_lock_panel(crate::ui::lock_once::Opening::NewDaily),
-            n if (ID_DAILY_EDIT..ID_DAILY_EDIT + MAX_DAILY_LOCKS).contains(&n) => {
-                if let Some(id) = self
-                    .orch
-                    .config
-                    .lock
-                    .daily
-                    .get(n - ID_DAILY_EDIT)
-                    .map(|d| d.id)
-                {
-                    self.edit_daily_lock(id);
-                }
-            }
+            ID_DAILY_KEEP => self.keep_edited_daily_lock(),
             n if (ID_DAILY_DELETE..ID_DAILY_DELETE + MAX_DAILY_LOCKS).contains(&n) => {
                 if let Some(id) = self
                     .orch
