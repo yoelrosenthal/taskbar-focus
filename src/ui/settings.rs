@@ -296,7 +296,7 @@ const COLON_W: i32 = 12;
 /// Width of the AM/PM drop-down.
 const HALF_W: i32 = 76;
 /// Width of a saved lock's name box, and of each of its minute boxes.
-const SAVED_NAME_W: i32 = 176;
+const SAVED_NAME_W: i32 = 166;
 const SAVED_EMOJI_W: i32 = 44;
 const SAVED_MINUTES_W: i32 = 60;
 /// Space between neighbouring cards.
@@ -2157,7 +2157,7 @@ unsafe fn place(it: &Item, y: i32, fields: &mut Vec<Field>) -> (i32, Option<RECT
             show(s.locked_word, x, text_y, 64, EDIT_H);
             x += 64;
             text_box(s.locked, false, x, control_y, SAVED_MINUTES_W);
-            x += SAVED_MINUTES_W + 6;
+            x += SAVED_MINUTES_W + 2;
             show(s.minutes_word, x, text_y, 30, EDIT_H);
             show(s.strict, right - 16 - 104, control_y, 104, FIELD_H);
             let bottom = y + card_h;

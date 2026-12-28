@@ -5,7 +5,8 @@
 //! keeps a nested message loop until the panel is answered, so the caller must
 //! ignore other lock commands until it returns.
 //!
-//! Saved locks sit in a row of buttons above the lengths. Pressing one sets
+//! Saved locks sit in a row of buttons above the lengths, or two rows of two
+//! once there are three buttons, the panel growing to fit. Pressing one sets
 //! that lock, "+ Save" keeps what the panel shows under a typed name, and a
 //! right-click renames, updates or deletes one. While a name is typed, the
 //! box beside it picks an emoji from a short list, and an emoji typed in the
@@ -277,9 +278,9 @@ fn c(v: (u8, u8, u8)) -> COLORREF {
 /// Top of the row holding a field's label and its stepper or switch.
 fn row_top(field: Field) -> i32 {
     match field {
-        Field::Lead => 144,
-        Field::Locked => 228,
-        Field::Strict => 312,
+        Field::Lead => 144 + SHIFT.get(),
+        Field::Locked => 228 + SHIFT.get(),
+        Field::Strict => 312 + SHIFT.get(),
     }
 }
 
@@ -294,15 +295,61 @@ fn tile_count(saved: usize) -> usize {
     saved + usize::from(saved < MAX_SAVED_LOCKS)
 }
 
+/// The buttons go in two rows of two once there are this many, so that each
+/// keeps room for its emoji, name and lengths.
+const TWO_ROWS_FROM: usize = 3;
+
 fn tile_rect(index: usize, count: usize) -> RECT {
-    let n = count.max(1) as i32;
+    let (columns, row, column) = match count >= TWO_ROWS_FROM {
+        true => (2, index / 2, index % 2),
+        false => (count.max(1), 0, index),
+    };
+    let n = columns as i32;
     let width = (W - 2 * PAD - TILE_GAP * (n - 1)) / n;
-    let left = PAD + index as i32 * (width + TILE_GAP);
-    let right = match index as i32 == n - 1 {
+    let left = PAD + column as i32 * (width + TILE_GAP);
+    let right = match column as i32 == n - 1 {
         true => W - PAD,
         false => left + width,
     };
-    rect(left, TILES_TOP, right, TILES_TOP + TILE_H)
+    let top = TILES_TOP + row as i32 * (TILE_H + TILE_GAP);
+    rect(left, top, right, top + TILE_H)
+}
+
+thread_local! {
+    /// How far everything under the saved-lock buttons sits below where it
+    /// would with a single row of them: one more row when there are two.
+    static SHIFT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// The shift that `saved` locks need, per [`SHIFT`].
+fn shift_for(saved: usize) -> i32 {
+    match tile_count(saved) >= TWO_ROWS_FROM {
+        true => TILE_H + TILE_GAP,
+        false => 0,
+    }
+}
+
+/// The panel's height with its current rows of buttons.
+fn height() -> i32 {
+    H + SHIFT.get()
+}
+
+/// Grow or shrink the panel when the buttons change between one row and two.
+unsafe fn relayout(hwnd: HWND, st: &State) {
+    let shift = shift_for(st.saved.len());
+    if shift == SHIFT.get() {
+        return;
+    }
+    SHIFT.set(shift);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        W,
+        height(),
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 /// The box that picks the emoji, first in the row where a name is typed.
@@ -374,11 +421,11 @@ fn switch_rect() -> RECT {
 }
 
 fn cancel_rect() -> RECT {
-    rect(PAD, H - 58, W / 2 - 5, H - 22)
+    rect(PAD, height() - 58, W / 2 - 5, height() - 22)
 }
 
 fn set_rect() -> RECT {
-    rect(W / 2 + 5, H - 58, W - PAD, H - 22)
+    rect(W / 2 + 5, height() - 58, W - PAD, height() - 22)
 }
 
 fn hit(rc: RECT, x: i32, y: i32) -> bool {
@@ -519,7 +566,8 @@ unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
         let instance = GetModuleHandleW(None).ok()?;
         let work = crate::ui::alert::monitor_work(owner);
         let x = work.left + ((work.right - work.left) - W) / 2;
-        let y = work.top + ((work.bottom - work.top) - H) / 2;
+        SHIFT.set(shift_for(out.saved.len()));
+        let y = work.top + ((work.bottom - work.top) - height()) / 2;
         let mut finished = false;
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -529,7 +577,7 @@ unsafe fn run(owner: HWND, start: Choice, out: &mut Outcome) -> Option<()> {
             x,
             y,
             W,
-            H,
+            height(),
             Some(owner),
             None,
             Some(instance.into()),
@@ -637,16 +685,6 @@ unsafe fn text(
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     DrawTextW(hdc, &mut wide, &mut rc, flags | DT_NOPREFIX);
     SelectObject(hdc, old);
-}
-
-/// How wide `s` is when drawn in `font`.
-unsafe fn text_width(hdc: HDC, s: &str, font: HFONT) -> i32 {
-    let old = SelectObject(hdc, font.into());
-    let wide: Vec<u16> = s.encode_utf16().collect();
-    let mut size = windows::Win32::Foundation::SIZE::default();
-    let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
-    SelectObject(hdc, old);
-    size.cx
 }
 
 const ONE_LINE: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0);
@@ -786,12 +824,6 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
         return;
     }
     let count = tile_count(st.saved.len());
-    let first = tile_rect(0, count);
-    let room = first.right - first.left - 14;
-    let emoji_first = st.saved.iter().all(|l| {
-        let fits = |s: &str| text_width(hdc, s, st.font_tile) <= room;
-        l.emoji.is_empty() || !fits(&l.name) || fits(&format!("{} {}", l.emoji, l.name))
-    });
     for i in 0..count {
         let rc = tile_rect(i, count);
         match st.saved.get(i) {
@@ -802,24 +834,16 @@ unsafe fn paint_tiles(hdc: HDC, st: &State) {
                 };
                 fill_round(hdc, rc, fill, fill, 10);
                 let name = rect(rc.left + 8, rc.top + 6, rc.right - 6, rc.top + 26);
-                let (label, aside) = match (lock.emoji.is_empty(), emoji_first) {
-                    (true, _) => (lock.name.clone(), String::new()),
-                    (false, true) => (format!("{} {}", lock.emoji, lock.name), String::new()),
-                    (false, false) => (lock.name.clone(), format!("{}  ", lock.emoji)),
+                let label = match lock.emoji.is_empty() {
+                    true => lock.name.clone(),
+                    false => format!("{} {}", lock.emoji, lock.name),
                 };
                 text(hdc, &label, name, st.font_tile, c(INK), clipped);
-                let lengths = match count < MAX_SAVED_LOCKS {
-                    true => format!(
-                        "{aside}in {} \u{b7} {}",
-                        short_minutes(lock.lead_minutes),
-                        short_minutes(lock.locked_minutes)
-                    ),
-                    false => format!(
-                        "{aside}{} \u{b7} {}",
-                        short_minutes(lock.lead_minutes),
-                        short_minutes(lock.locked_minutes)
-                    ),
-                };
+                let lengths = format!(
+                    "in {} \u{b7} {}",
+                    short_minutes(lock.lead_minutes),
+                    short_minutes(lock.locked_minutes)
+                );
                 let ink = if lock.strict { c(ACCENT) } else { c(DIM) };
                 let line = rect(rc.left + 8, rc.top + 26, rc.right - 6, rc.bottom - 6);
                 text(hdc, &lengths, line, st.font_small, ink, clipped);
@@ -999,9 +1023,9 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     let mut ps = PAINTSTRUCT::default();
     let screen = BeginPaint(hwnd, &mut ps);
     let hdc = CreateCompatibleDC(Some(screen));
-    let bitmap = CreateCompatibleBitmap(screen, W, H);
+    let bitmap = CreateCompatibleBitmap(screen, W, height());
     let old_bitmap = SelectObject(hdc, bitmap.into());
-    let all = rect(0, 0, W, H);
+    let all = rect(0, 0, W, height());
     let bg = CreateSolidBrush(c(BG));
     FillRect(hdc, &all, bg);
     let _ = DeleteObject(bg.into());
@@ -1123,7 +1147,7 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         CENTRED,
     );
 
-    let _ = BitBlt(screen, 0, 0, W, H, Some(hdc), 0, 0, SRCCOPY);
+    let _ = BitBlt(screen, 0, 0, W, height(), Some(hdc), 0, 0, SRCCOPY);
     SelectObject(hdc, old_bitmap);
     let _ = DeleteObject(bitmap.into());
     let _ = DeleteDC(hdc);
@@ -1174,6 +1198,7 @@ unsafe fn press(hwnd: HWND, st: &mut State, target: Target) {
         Target::NameSave => st.commit_name(),
         Target::NameCancel => st.naming = None,
     }
+    relayout(hwnd, st);
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -1232,6 +1257,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = point(lparam);
             if let Some(Target::Tile(index)) = target_at(st, x, y) {
                 tile_menu(hwnd, st, index, x, y);
+                relayout(hwnd, st);
             }
             LRESULT(0)
         }
