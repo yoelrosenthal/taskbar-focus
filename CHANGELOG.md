@@ -10,6 +10,14 @@ request is merged into `main`; there is no need to edit them by hand.
 
 <!-- next-release -->
 
+## [0.13.1] - 2027-01-01
+
+### Fixed
+
+- grow the lock and confirmation cards to fit their text
+
+**Full changelog**: https://github.com/yoelrosenthal/taskbar-focus/compare/v0.13.0...v0.13.1
+
 ## [0.13.0] - 2026-12-28
 
 ### Added
