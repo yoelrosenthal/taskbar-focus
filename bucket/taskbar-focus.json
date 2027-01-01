@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/yoelrosenthal/taskbar-focus/releases/download/v0.13.1/taskbar-focus.exe#/taskbar-focus.exe",
-      "hash": "1ec1f07f516355f41fe67118407eb4bfc49ef141c8be6b19567da420e78cbea0"
+      "hash": "f6b2052ed456e476a3552215ccb2f2dbf16aa9e3513e060f3bbdbfc5813d0612"
     }
   },
   "bin": "taskbar-focus.exe",
