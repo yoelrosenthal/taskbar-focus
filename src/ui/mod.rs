@@ -121,6 +121,38 @@ pub fn menu_icon() -> windows::Win32::Graphics::Gdi::HBITMAP {
     HBITMAP(raw as *mut _)
 }
 
+/// How tall `text` is in `font` when wrapped to `width`, so a pop-up can be
+/// made tall enough to show all of it. Paint it with `DT_NOPREFIX` to match.
+/// Empty text is not measured, since Windows reads it even when told it has no
+/// characters.
+pub fn wrapped_height(text: &str, font: windows::Win32::Graphics::Gdi::HFONT, width: i32) -> i32 {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        DrawTextW, GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK,
+    };
+    if text.is_empty() {
+        return 0;
+    }
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT {
+        right: width,
+        ..Default::default()
+    };
+    unsafe {
+        let hdc = GetDC(None);
+        let old = SelectObject(hdc, font.into());
+        DrawTextW(
+            hdc,
+            &mut units,
+            &mut rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+        ReleaseDC(None, hdc);
+    }
+    rc.bottom
+}
+
 /// Paint the first line of a pop-up: the application icon, then the app's name
 /// and `topic`, as in "TASKBAR FOCUS · PC LOCK". The icon sits at the left of
 /// `row`, centred in its height.

@@ -36,7 +36,13 @@ pub const ARROW: usize = 0x1_0000;
 const ARROW_W: i32 = 34;
 
 const W: i32 = 460;
-const H: i32 = 248;
+/// Height of a card with up to two lines of body text. More makes it taller.
+const MIN_H: i32 = 248;
+/// Space left and right of the card's text.
+const TEXT_INSET: i32 = 28;
+const BODY_TOP: i32 = 118;
+/// Space from the end of the body text to the bottom edge, for the buttons.
+const BELOW_BODY: i32 = 84;
 const GAP: i32 = 12;
 
 /// What a card says.
@@ -142,6 +148,7 @@ fn label(action: Action, card: &Card) -> String {
 
 struct State {
     content: Content,
+    height: i32,
     font_eyebrow: HFONT,
     font_title: HFONT,
     font_body: HFONT,
@@ -153,16 +160,23 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((b as u32) << 16 | (g as u32) << 8 | r as u32)
 }
 
-/// Buttons run from the right edge; the last one is rightmost.
-fn button_rect(index: usize, count: usize) -> RECT {
+/// How tall a card must be to show all of `body`.
+fn card_height(body: &str, font: HFONT) -> i32 {
+    let text = crate::ui::wrapped_height(body, font, W - 2 * TEXT_INSET);
+    (BODY_TOP + text + BELOW_BODY).max(MIN_H)
+}
+
+/// A button's place in a card `height` tall. Buttons run from the right edge;
+/// the last one is rightmost.
+fn button_rect(index: usize, count: usize, height: i32) -> RECT {
     let width = 172;
     let from_right = (count - 1 - index) as i32;
     let right = W - 24 - from_right * (width + GAP);
     RECT {
         left: right - width,
-        top: H - 58,
+        top: height - 58,
         right,
-        bottom: H - 22,
+        bottom: height - 22,
     }
 }
 
@@ -219,15 +233,17 @@ pub fn show(owner: HWND, anchor: HWND, content: Content) -> Option<HWND> {
         } else {
             None
         };
+        let font_body = make_font(17, FW_NORMAL.0 as i32);
+        let height = card_height(&content.body, font_body);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             wide(CLASS).as_pcwstr(),
             wide(&content.title).as_pcwstr(),
             WS_POPUP,
             work.left + ((work.right - work.left) - W) / 2,
-            work.top + ((work.bottom - work.top) - H) / 2,
+            work.top + ((work.bottom - work.top) - height) / 2,
             W,
-            H,
+            height,
             Some(owner),
             None,
             Some(instance.into()),
@@ -237,6 +253,7 @@ pub fn show(owner: HWND, anchor: HWND, content: Content) -> Option<HWND> {
             if let Some(d) = dim {
                 let _ = DestroyWindow(d);
             }
+            let _ = DeleteObject(font_body.into());
             return None;
         };
         let pref = DWMWCP_ROUND;
@@ -248,9 +265,10 @@ pub fn show(owner: HWND, anchor: HWND, content: Content) -> Option<HWND> {
         );
         let st = Box::new(State {
             content,
+            height,
             font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
             font_title: make_font(30, FW_SEMIBOLD.0 as i32),
-            font_body: make_font(17, FW_NORMAL.0 as i32),
+            font_body,
             dim,
             pressed: None,
         });
@@ -284,14 +302,30 @@ unsafe fn show_dim(
     Some(hwnd)
 }
 
-/// Replace what an open card says. The buttons keep their places.
+/// Replace what an open card says. The buttons keep their places, unless the
+/// new text needs a taller card. It never shrinks, so a countdown cannot make
+/// them jump back and forth.
 pub fn update(hwnd: HWND, content: Content) {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         if ptr.is_null() || (*ptr).content == content {
             return;
         }
-        (*ptr).content = content;
+        let st = &mut *ptr;
+        let needed = card_height(&content.body, st.font_body);
+        st.content = content;
+        if needed > st.height {
+            st.height = needed;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                W,
+                needed,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -329,6 +363,7 @@ unsafe fn fill(hdc: HDC, rc: RECT, color: COLORREF) {
 }
 
 unsafe fn paint(hdc: HDC, st: &State) {
+    let height = st.height;
     let accent = rgb(0xE8, 0x56, 0x3F);
     let rect = |left, top, right, bottom| RECT {
         left,
@@ -336,13 +371,17 @@ unsafe fn paint(hdc: HDC, st: &State) {
         right,
         bottom,
     };
-    fill(hdc, rect(0, 0, W, H), rgb(0x22, 0x20, 0x1E));
+    fill(hdc, rect(0, 0, W, height), rgb(0x22, 0x20, 0x1E));
     fill(hdc, rect(0, 0, W, 5), accent);
-    fill(hdc, rect(28, H - 74, W - 28, H - 73), rgb(0x3A, 0x36, 0x32));
+    fill(
+        hdc,
+        rect(TEXT_INSET, height - 74, W - TEXT_INSET, height - 73),
+        rgb(0x3A, 0x36, 0x32),
+    );
     SetBkMode(hdc, TRANSPARENT);
     crate::ui::paint_header(
         hdc,
-        rect(28, 28, W - 28, 52),
+        rect(TEXT_INSET, 28, W - TEXT_INSET, 52),
         st.font_eyebrow,
         rgb(0xD2, 0xCB, 0xC4),
         "PC LOCK",
@@ -355,7 +394,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
         st.font_title,
         ink,
         &st.content.title,
-        rect(title_left, 64, W - 28, 108),
+        rect(title_left, 64, W - TEXT_INSET, 108),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     text(
@@ -363,7 +402,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
         st.font_body,
         rgb(0xA8, 0xA2, 0x9C),
         &st.content.body,
-        rect(28, 118, W - 28, H - 78),
+        rect(TEXT_INSET, BODY_TOP, W - TEXT_INSET, height - 78),
         DT_LEFT | DT_WORDBREAK,
     );
     let count = st.content.buttons.len();
@@ -376,7 +415,7 @@ unsafe fn paint(hdc: HDC, st: &State) {
             (false, false) => rgb(0x3A, 0x36, 0x32),
             (false, true) => rgb(0x2C, 0x29, 0x26),
         };
-        let rc = button_rect(i, count);
+        let rc = button_rect(i, count, height);
         let split = st.content.split == Some(i);
         crate::ui::fluent::round_rect(hdc, rc, rgb(0x22, 0x20, 0x1E), color, color, 10);
         let label_rc = match split {
@@ -425,7 +464,8 @@ pub fn button_on_screen(hwnd: HWND, index: usize) -> RECT {
     unsafe {
         let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
         let count = st.as_ref().map_or(1, |st| st.content.buttons.len()).max(1);
-        let rc = button_rect(index.min(count - 1), count);
+        let height = st.as_ref().map_or(MIN_H, |st| st.height);
+        let rc = button_rect(index.min(count - 1), count, height);
         to_screen(hwnd, rc)
     }
 }
@@ -459,10 +499,11 @@ unsafe fn button_at(st: &State, lparam: LPARAM) -> Option<usize> {
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let count = st.content.buttons.len();
     let i = (0..count).find(|&i| {
-        let rc = button_rect(i, count);
+        let rc = button_rect(i, count, st.height);
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
     })?;
-    let arrow = st.content.split == Some(i) && x >= button_rect(i, count).right - ARROW_W;
+    let arrow =
+        st.content.split == Some(i) && x >= button_rect(i, count, st.height).right - ARROW_W;
     Some(if arrow { i | ARROW } else { i })
 }
 
@@ -487,10 +528,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let buffer = CreateCompatibleDC(Some(hdc));
-            let bitmap = CreateCompatibleBitmap(hdc, W, H);
+            let bitmap = CreateCompatibleBitmap(hdc, W, st.height);
             let old = SelectObject(buffer, bitmap.into());
             paint(buffer, st);
-            let _ = BitBlt(hdc, 0, 0, W, H, Some(buffer), 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, W, st.height, Some(buffer), 0, 0, SRCCOPY);
             SelectObject(buffer, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(buffer);

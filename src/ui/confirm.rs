@@ -19,7 +19,16 @@ use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusConfirm";
 const W: i32 = 440;
-const H: i32 = 228;
+/// Height of the card with a one-line title and up to two lines of body text.
+/// More makes it taller.
+const MIN_H: i32 = 228;
+/// Space left and right of the card's text.
+const TEXT_INSET: i32 = 24;
+const TITLE_TOP: i32 = 60;
+/// Least space from the top of the title to the top of the body.
+const MIN_TITLE_H: i32 = 48;
+/// Space from the end of the body text to the bottom edge, for the buttons.
+const BELOW_BODY: i32 = 78;
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((b as u32) << 16 | (g as u32) << 8 | r as u32)
@@ -51,21 +60,42 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     CreateFontIndirectW(&lf)
 }
 
-fn keep_rect() -> RECT {
-    RECT {
-        left: W - 168,
-        top: H - 58,
-        right: W - 24,
-        bottom: H - 22,
-    }
+/// Where the parts that depend on the length of the text go.
+#[derive(Clone, Copy)]
+struct Layout {
+    body_top: i32,
+    height: i32,
 }
 
-fn action_rect() -> RECT {
-    RECT {
-        left: 24,
-        top: H - 58,
-        right: 24 + 168,
-        bottom: H - 22,
+impl Layout {
+    /// Room for all of the title and the body, however many lines they take.
+    fn measure(title: &str, font_title: HFONT, body: &str, font_body: HFONT) -> Self {
+        let width = W - 2 * TEXT_INSET;
+        let title_h = crate::ui::wrapped_height(title, font_title, width);
+        let body_h = crate::ui::wrapped_height(body, font_body, width);
+        let body_top = TITLE_TOP + (title_h + 10).max(MIN_TITLE_H);
+        Layout {
+            body_top,
+            height: (body_top + body_h + BELOW_BODY).max(MIN_H),
+        }
+    }
+
+    fn keep_rect(self) -> RECT {
+        RECT {
+            left: W - 168,
+            top: self.height - 58,
+            right: W - 24,
+            bottom: self.height - 22,
+        }
+    }
+
+    fn action_rect(self) -> RECT {
+        RECT {
+            left: 24,
+            top: self.height - 58,
+            right: 24 + 168,
+            bottom: self.height - 22,
+        }
     }
 }
 
@@ -80,6 +110,7 @@ enum Which {
 }
 
 struct State {
+    layout: Layout,
     eyebrow: String,
     title: String,
     body: String,
@@ -153,7 +184,11 @@ pub fn ask(owner: HWND, q: &Question) -> bool {
         };
         let work = crate::ui::alert::monitor_work(owner);
         let x = work.left + ((work.right - work.left) - W) / 2;
-        let y = work.top + ((work.bottom - work.top) - H) / 2;
+        let font_eyebrow = make_font(13, FW_SEMIBOLD.0 as i32);
+        let font_title = make_font(26, FW_SEMIBOLD.0 as i32);
+        let font_body = make_font(16, FW_NORMAL.0 as i32);
+        let layout = Layout::measure(q.title, font_title, q.body, font_body);
+        let y = work.top + ((work.bottom - work.top) - layout.height) / 2;
 
         let mut accepted = false;
         let mut finished = false;
@@ -166,14 +201,19 @@ pub fn ask(owner: HWND, q: &Question) -> bool {
             x,
             y,
             W,
-            H,
+            layout.height,
             Some(owner),
             None,
             Some(instance.into()),
             None,
         ) {
             Ok(h) => h,
-            Err(_) => return false,
+            Err(_) => {
+                for font in [font_eyebrow, font_title, font_body] {
+                    let _ = DeleteObject(font.into());
+                }
+                return false;
+            }
         };
 
         let pref = DWMWCP_ROUND;
@@ -185,14 +225,15 @@ pub fn ask(owner: HWND, q: &Question) -> bool {
         );
 
         let st = Box::new(State {
+            layout,
             eyebrow: q.eyebrow.to_string(),
             title: q.title.to_string(),
             body: q.body.to_string(),
             keep: q.keep.to_string(),
             action: q.action.to_string(),
-            font_eyebrow: make_font(13, FW_SEMIBOLD.0 as i32),
-            font_title: make_font(26, FW_SEMIBOLD.0 as i32),
-            font_body: make_font(16, FW_NORMAL.0 as i32),
+            font_eyebrow,
+            font_title,
+            font_body,
             pressed: None,
             accepted: &mut accepted,
             finished: &mut finished,
@@ -285,9 +326,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::ui::paint_header(
                 hdc,
                 RECT {
-                    left: 24,
+                    left: TEXT_INSET,
                     top: 26,
-                    right: rc.right - 24,
+                    right: rc.right - TEXT_INSET,
                     bottom: 50,
                 },
                 st.font_eyebrow,
@@ -300,23 +341,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             SetTextColor(hdc, rgb(0xF7, 0xF5, 0xF2));
             let mut title: Vec<u16> = st.title.encode_utf16().collect();
             let mut title_rc = RECT {
-                left: 24,
-                top: 60,
-                right: rc.right - 24,
-                bottom: 104,
+                left: TEXT_INSET,
+                top: TITLE_TOP,
+                right: rc.right - TEXT_INSET,
+                bottom: st.layout.body_top,
             };
-            DrawTextW(hdc, &mut title, &mut title_rc, DT_LEFT | DT_WORDBREAK);
+            DrawTextW(
+                hdc,
+                &mut title,
+                &mut title_rc,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            );
 
             SelectObject(hdc, st.font_body.into());
             SetTextColor(hdc, rgb(0xA8, 0xA2, 0x9C));
             let mut body: Vec<u16> = st.body.encode_utf16().collect();
             let mut body_rc = RECT {
-                left: 24,
-                top: 108,
-                right: rc.right - 24,
+                left: TEXT_INSET,
+                top: st.layout.body_top,
+                right: rc.right - TEXT_INSET,
                 bottom: rc.bottom - 74,
             };
-            DrawTextW(hdc, &mut body, &mut body_rc, DT_LEFT | DT_WORDBREAK);
+            DrawTextW(
+                hdc,
+                &mut body,
+                &mut body_rc,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            );
 
             let keep_fill = if st.pressed == Some(Which::Keep) {
                 rgb(0xE0, 0xDC, 0xD6)
@@ -325,7 +376,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             paint_pill(
                 hdc,
-                keep_rect(),
+                st.layout.keep_rect(),
                 keep_fill,
                 &st.keep,
                 rgb(0x1C, 0x1A, 0x18),
@@ -338,7 +389,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             paint_pill(
                 hdc,
-                action_rect(),
+                st.layout.action_rect(),
                 action_fill,
                 &st.action,
                 rgb(0xFF, 0xFF, 0xFF),
@@ -354,9 +405,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let x = (lparam.0 as i32) & 0xFFFF;
             let y = ((lparam.0 as i32) >> 16) & 0xFFFF;
-            let which = if hit(keep_rect(), x, y) {
+            let which = if hit((*ptr).layout.keep_rect(), x, y) {
                 Some(Which::Keep)
-            } else if hit(action_rect(), x, y) {
+            } else if hit((*ptr).layout.action_rect(), x, y) {
                 Some(Which::Action)
             } else {
                 None
@@ -377,8 +428,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             (*ptr).pressed = None;
             let _ = InvalidateRect(Some(hwnd), None, true);
             match was {
-                Some(Which::Keep) if hit(keep_rect(), x, y) => finish(hwnd, false),
-                Some(Which::Action) if hit(action_rect(), x, y) => finish(hwnd, true),
+                Some(Which::Keep) if hit((*ptr).layout.keep_rect(), x, y) => finish(hwnd, false),
+                Some(Which::Action) if hit((*ptr).layout.action_rect(), x, y) => finish(hwnd, true),
                 _ => {}
             }
             LRESULT(0)
